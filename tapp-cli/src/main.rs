@@ -20,6 +20,10 @@ static INSECURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// --tls-pin, normalized to lowercase hex: the server's SPKI sha256 to require.
 static TLS_PIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// --attest-connection: verify the https:// server's evidence over the connection the
+/// command then uses, and refuse to send anything unless it is bound to that connection.
+static ATTEST_CONNECTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// --legacy-sign: sign `Method:timestamp` instead of binding the request body.
 /// Only for tapp-server < 0.9.0. Never chosen automatically — falling back on
 /// failure would let anyone who can make a request fail obtain the weaker
@@ -66,7 +70,23 @@ async fn create_client(
         None
     };
 
-    let client = if let Some(path) = unix_path {
+    let attest = *ATTEST_CONNECTION.get().unwrap_or(&false);
+    if attest && !server.starts_with("https://") {
+        return Err(
+            "--attest-connection needs an https:// server: only the TLS listener \
+                    binds its evidence to a connection"
+                .into(),
+        );
+    }
+
+    let client = if attest {
+        let pins = TLS_PIN.get().cloned().flatten().into_iter().collect();
+        let bound = tapp_common::pinned_tls::bound_grpc_channel(server, pins)
+            .await
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        attest_connection(&bound, server).await?;
+        TappServiceClient::new(bound.channel)
+    } else if let Some(path) = unix_path {
         let channel = tonic::transport::Endpoint::from_static("http://[::]:50051")
             .connect_with_connector(service_fn(move |_: http::Uri| {
                 let path = path.clone();
@@ -107,6 +127,62 @@ async fn create_client(
     warn_if_incompatible(client.clone()).await;
 
     Ok(client)
+}
+
+/// The AS --attest-connection asks when TAPP_AS_ENDPOINT is not set: the same default as
+/// `verify-app --as-endpoint`.
+const DEFAULT_AS_ENDPOINT: &str = "https://tappscan.0g.ai:50004";
+
+/// Verify, over `bound` itself, that the other end of it is a TEE running a published image,
+/// and refuse otherwise. On success every request on `bound.channel` reaches that TEE.
+async fn attest_connection(
+    bound: &tapp_common::pinned_tls::BoundChannel,
+    server: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use tapp_common::refvalues;
+    let as_endpoint =
+        std::env::var("TAPP_AS_ENDPOINT").unwrap_or_else(|_| DEFAULT_AS_ENDPOINT.to_string());
+    let as_pubkey = std::env::var("TAPP_AS_PUBKEY")
+        .ok()
+        .filter(|k| !k.is_empty());
+    // Unpinned, the AS's verdict could come from whoever is on the path to the AS, and this
+    // check would be only as good as that path. A check that can be forged is refused
+    // rather than reported with a warning nobody reads before sending their secrets.
+    if !as_endpoint.starts_with("https://") || as_pubkey.is_none() {
+        return Err(format!(
+            "--attest-connection needs an authenticated AS: set TAPP_AS_PUBKEY to the pin of \
+             {as_endpoint} (docs/TAPPSCAN.md), with an https:// TAPP_AS_ENDPOINT"
+        )
+        .into());
+    }
+    let loaded = refvalues::from_github(
+        refvalues::DEFAULT_REPO,
+        refvalues::DEFAULT_REF,
+        refvalues::DEFAULT_PATH,
+    )
+    .await
+    .map_err(|e| format!("--attest-connection: reference values unavailable: {e}"))?;
+    // The node's own evidence (empty app id): its common signer and :50052 key.
+    let d = tapp_common::verify::attest_connection(
+        bound,
+        server,
+        "",
+        &as_endpoint,
+        as_pubkey.as_deref(),
+        &[],
+        Some(loaded.sets.as_slice()),
+    )
+    .await?;
+    if let Some(why) = d.connection_unattested() {
+        return Err(format!("--attest-connection: refusing to use {server}: {why}").into());
+    }
+    eprintln!(
+        "🔗 {server}: the TEE at the other end of this connection is attested — node signer {}, \
+         image {}",
+        d.signer,
+        boot_chain_summary([&d.boot_chain], false)
+    );
+    Ok(())
 }
 
 /// gRPC interface version this CLI was built against — the tapp-server
@@ -151,6 +227,16 @@ struct Cli {
     /// defeats active man-in-the-middle, no CA involved.
     #[arg(long, global = true)]
     tls_pin: Option<String>,
+
+    /// Before sending anything to the https:// server, verify its evidence over the very
+    /// connection the command then uses, and refuse unless that evidence names this
+    /// connection (tapp-server >= 0.12.0, TLS 1.3). Stronger than --tls-pin: a pin proves the
+    /// peer holds the attested key, this proves the peer IS the attested TEE — a copy of the
+    /// key on another machine cannot pass it. Needs the AS and its pin in TAPP_AS_ENDPOINT
+    /// (default https://tappscan.0g.ai:50004) and TAPP_AS_PUBKEY (docs/TAPPSCAN.md); checks
+    /// the boot chain against the published reference values. One AS call per command.
+    #[arg(long, global = true)]
+    attest_connection: bool,
 
     /// Sign the legacy `Method:timestamp` message instead of binding the request
     /// body. Only needed for tapp-server < 0.9.0, which rejects body-bound
@@ -913,6 +999,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let _ = TLS_PIN.set(pin);
+    let _ = ATTEST_CONNECTION.set(cli.attest_connection);
 
     if cli.ledger {
         if let Err(e) =
@@ -2603,6 +2690,29 @@ fn print_trust_anchors(
     }
 }
 
+/// Whether the evidence names the connection it was fetched over. Silent where nothing was
+/// checked (plaintext); a node that predates the binding is said so but not held against it.
+fn print_connection_binding(
+    c: tapp_common::verify::ConnectionBinding,
+    indent: &str,
+    label_width: usize,
+) {
+    use tapp_common::verify::ConnectionBinding;
+    let line = match c {
+        ConnectionBinding::NotChecked => return,
+        ConnectionBinding::Bound => "✓ the evidence names this TLS 1.3 connection",
+        ConnectionBinding::Absent => {
+            "- not bound to the connection (tapp-server < 0.12.0); the TLS key above is all \
+             that ties the node to its endpoint"
+        }
+        ConnectionBinding::Mismatch => {
+            "✗ the evidence names another connection: something between here and the TEE \
+             fetched it and passed it on"
+        }
+    };
+    println!("{}{:<w$}: {}", indent, "connection", line, w = label_width);
+}
+
 fn print_tls_binding(tls_public_key: &str, indent: &str, label_width: usize) {
     if tls_public_key.is_empty() {
         return;
@@ -2995,6 +3105,7 @@ async fn verify_app_cmd(
         println!("  server      : {}", d.server);
         println!("  signer      : {}  (attested in report_data)", d.signer);
         print_tls_binding(&d.tls_public_key, "  ", 12);
+        print_connection_binding(d.connection, "  ", 12);
         let (identity_warned, identity_failed) =
             print_typed_identity(&d.identity, d.identity_unattested(), "  ", 12);
         let identity_conflicts = typed_identity_conflicts(
@@ -3078,6 +3189,7 @@ async fn verify_app_cmd(
             || !identity_conflicts.is_empty()
             || !d.replay_ok
             || d.fresh == Some(false)
+            || d.connection == tapp_common::verify::ConnectionBinding::Mismatch
             || !conflicts.is_empty()
             || kms_unrecorded
             || kms_freshness_failed

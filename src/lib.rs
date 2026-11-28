@@ -26,6 +26,7 @@ mod signer_cache;
 mod start_identity;
 pub mod task_manager;
 pub mod tls_cert;
+pub mod tls_listener;
 pub mod utils;
 
 pub use boot::BootService;
@@ -944,6 +945,12 @@ impl TappService for TappServiceImpl {
     ) -> Result<Response<GetEvidenceResponse>, Status> {
         info!("Calling GetEvidence");
         debug!("Request: {:?}", request);
+        // Set only on the TLS listener: the connection this request came over, which the
+        // evidence is then bound to (RuntimeData::tls_exporter).
+        let tls_exporter = request
+            .extensions()
+            .get::<tls_listener::BoundConnectInfo>()
+            .map(|i| i.exporter);
         let req = request.into_inner();
         // Use this app's node signer (TEE-derived address) in runtime data so the
         // attestation binds to the on-chain registered signer.
@@ -968,6 +975,7 @@ impl TappService for TappServiceImpl {
                 req,
                 &key_pair.eth_address,
                 tls_public_key,
+                tls_exporter,
                 kms_keys,
                 identities,
                 commitments,

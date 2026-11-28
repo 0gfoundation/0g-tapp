@@ -270,11 +270,12 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 | `kms_keys` | Legacy address/public-key declarations. Read for compatibility; new generic KMS calls do not create these entries. |
 | `nonce` | Caller-supplied challenge, echoed back. A quote is self-authenticating but undated, so without a challenge a cached quote is indistinguishable from a fresh one. Pass `get-evidence --nonce <hex>` (≤64 bytes, must be random). |
 | `signer` | The Ethereum address derived inside the enclave — the identity `TappRegistry` records. Verifiers match it against the registered `signerAddress` to prove a signed message and the on-chain identity come from the same app on this TEE. |
+| `tls_exporter` | tapp-server ≥0.12.0, on the TLS listener only: the TLS 1.3 exporter (label `EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on. A caller that finds its own exporter here knows the TEE is the other end of *its* connection. See [Connection-bound evidence](#connection-bound-evidence). |
 | `tls_public_key` | sha256 of the app's TLS SubjectPublicKeyInfo, when it has one. This is what lets a client tie the certificate it was handed during a TLS handshake to a TEE running this app. |
 
 `GetEvidence` with an `app_id` answers for an app that was started this boot (running, or stopped since) and for one that is **being started**. The last is for the KMS's attested admission: before it releases an encrypted app's volume key, the KMS has the verifier check this node's evidence for the app, and the start is waiting for that key. Such evidence proves the app's signer is held in this TEE, not that the app runs — there is no `start_app` event for it yet, and reconciliation (verify-app, the scan) reads that event. A second `start-app` of an app that is being started is refused.
 
-`app_id`, `identities`, and `key_commitments` are explicit, including empty values. Optional legacy fields, nonce and TLS hash are omitted when unused. Two consequences for verifiers:
+`app_id`, `identities`, and `key_commitments` are explicit, including empty values. Optional legacy fields, nonce, TLS hash and connection exporter are omitted when unused. Two consequences for verifiers:
 
 - **A quote alone no longer names its signer** — the structure must accompany it. Nothing in the system passes a bare quote.
 - **Hash the bytes exactly as transmitted.** Never re-serialise them to check the hash.
@@ -282,6 +283,36 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 `sha512` is not arbitrary — `report_data` is 64 bytes and `sha512` fills it exactly. To have CoCo-AS check the binding itself, hand it the object as `structured_runtime_data` with `sha512` named (its default is sha384, and `raw_runtime_data` it compares unhashed). The AS re-serialises a structured object as canonical JSON (sorted keys, no whitespace) before hashing, and tapp-server writes the fields in that order, so the hash matches.
 
 Evidence from servers before v0.4.0 has no `runtime_data` field and a `report_data` whose first 20 bytes are the signer, zero-padded. Both readings are supported (`tapp-common/src/report_data.rs`, `tapp-common/src/verify.rs`); a missing field is reported as such rather than as a signer mismatch.
+
+### Connection-bound evidence
+
+`tls_public_key` proves the TEE holds a key. It does not prove the TEE is the other end of a
+given connection: anyone with a copy of that key completes the handshake too, and can pass the
+caller's challenge to the genuine node and hand its fresh evidence back. A pin (`--tls-pin`)
+cannot tell the two apart.
+
+From tapp-server 0.12.0 the TLS listener (:50052) is TLS 1.3 only, and `GetEvidence` over it
+writes the connection's exporter into `runtime_data.tls_exporter`. Both ends of a TLS 1.3
+connection derive the same exporter from that connection's handshake and nobody else can, a
+holder of the private key included, since the key only signs the handshake. A relay has two
+connections, so the node's evidence names the relay's connection and not the caller's. Verify
+evidence fetched over a connection, and send on that same connection:
+
+```bash
+export TAPP_AS_ENDPOINT=https://tappscan.0g.ai:50004 TAPP_AS_PUBKEY=0x<AS pin, docs/TAPPSCAN.md>
+tapp-cli -s https://<node>:50052 --attest-connection -k 0x<owner-key> start-app …
+```
+
+`--attest-connection` (tapp-cli ≥0.12.0) fetches the node's evidence over the connection the
+command then uses, checks the quote with the AS (which must be pinned), the boot chain
+against the published reference values, and the exporter, and refuses to send anything
+otherwise. The connection does not re-dial: if it breaks, the command fails rather than
+continue over a connection nothing attested. `verify-app` in direct mode against an
+`https://` server reports the same check as `connection : ✓`.
+
+It covers what the node serves on its TLS listener. An app's own TLS (behind nginx, say)
+is not covered: nginx does not hand the exporter to the app. Nor does it help if quotes
+themselves can be forged.
 
 ### App TLS certificates
 
@@ -401,7 +432,9 @@ bind_address = "127.0.0.1:50051"
 # bootstrap a pin from attested evidence over any channel:
 #   tapp-cli -s https://<host>:50052 --insecure get-evidence   # verify quote,
 #   tapp-cli -s https://<host>:50052 --tls-pin 0x<tls_public_key> …
-# `--insecure` alone encrypts but defeats passive observers only. "" disables.
+# `--insecure` alone encrypts but defeats passive observers only. TLS 1.3 only
+# (tapp-server >= 0.12.0), and evidence fetched over it names the connection:
+# see "Connection-bound evidence" (`--attest-connection`). "" disables.
 tls_bind_address = "0.0.0.0:50052"
 
 # Recommended. Listened on IN ADDITION to bind_address, and the only transport that
@@ -1015,6 +1048,10 @@ relay could do, and the echo is what rules it out; a quote echoing a different c
 fails whichever way it came. tapp-cli ≥ 0.11.2 relays through the scans below by default;
 ≤ 0.11.1 relays through scan URLs that are no longer current, so there pass `--relay <this network's scan URL>` (chain mode): mainnet
 `https://tappscan.0g.ai`, testnet `https://tappscan-testnet.34-122-75-6.sslip.io`.
+
+Direct mode against an `https://` server fetches the evidence over a TLS 1.3 connection and
+reports whether it names that connection (`connection : ✓`; `✗` fails the run, a node before
+0.12.0 shows `-`). See [Connection-bound evidence](#connection-bound-evidence).
 
 `docs/verify_app.py` does all of the above the same way (give it the AS, pin and relay as
 `AS_ENDPOINT`, `AS_PUBKEY`, `RELAY`), except the owner check (it does not read

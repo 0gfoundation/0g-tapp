@@ -115,6 +115,7 @@ report_data = sha512(runtime_data)
 | `kms_keys` | Legacy secp256k1 address/public-key declarations; new generic KMS retrievals do not populate this list |
 | `nonce` | the caller-supplied challenge (`--nonce`, ≤64 bytes), echoed back verbatim |
 | `signer` | the app's TEE-derived signer EVM address (20 bytes), i.e. the identity registered on-chain |
+| `tls_exporter` | ≥0.12.0, TLS listener only: the TLS 1.3 exporter (`EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on — see "Bound to the connection" below |
 | `tls_public_key` | sha256 of the app's TLS public key (SubjectPublicKeyInfo); absent if the app has never requested a TLS key |
 
 **Current typed identities (≥0.11.1):** validate the app id, canonical
@@ -545,6 +546,27 @@ clients that don't perform this check (browsers, anything using the system trust
 If you want pinning, CT monitoring, or ACME renewal, you must use `kms` — `local` changes the public key on every restart, breaking all of those. Conversely,
 `local` depends on neither the KMS nor on-chain registration and works from first boot. `local` is the default because it always works; stability is something you
 opt into when you need it.
+
+**Bound to the connection (≥0.12.0, the node's :50052 listener).** `H == H'` proves the peer
+holds the TEE's key, not that the peer *is* the TEE: whoever has a copy of the key completes
+the handshake too, and can relay your challenge to the genuine node and return its fresh
+evidence. So the TLS listener is TLS 1.3 only and `GetEvidence` over it adds
+`runtime_data.tls_exporter`, the connection's exporter, which both ends derive from that
+connection's handshake and nobody else can (the key only signs the handshake). A relay holds
+two connections, so the evidence names its connection to the node, not yours:
+
+```
+your exporter of this connection = E
+evidence fetched over this connection: runtime_data.tls_exporter = E'
+E == E'  →  the TEE is the other end of this connection; send on it, do not reconnect
+```
+
+`tapp-cli --attest-connection` does this before any command; `verify-app` direct mode shows it
+as `connection :`. Any TLS 1.3 library exposes the exporter (Go `ExportKeyingMaterial`, Node
+`exportKeyingMaterial`, rustls `export_keying_material`, OpenSSL
+`SSL_export_keying_material`); Python's `ssl` module does not, use pyOpenSSL. Label
+`EXPERIMENTAL-0g-tapp-evidence`, no context, 32 bytes. `docs/verify_app.py` fetches through
+grpcurl, which does not expose it, so it cannot make this check.
 
 ---
 

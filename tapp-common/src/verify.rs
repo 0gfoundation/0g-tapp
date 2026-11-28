@@ -304,6 +304,8 @@ struct Attested {
     /// sha256 of the app's TLS public key, `0x…`, empty when the app has no TLS key yet.
     /// A client compares this against the key it was handed during a handshake.
     tls_public_key: String,
+    /// The connection exporter the evidence names, `0x…`; empty when it names none.
+    tls_exporter: String,
     identity: crate::identity_verify::IdentityVerification,
     /// The KMS keys listed, those in the form tapp-server writes (`read_kms_keys`).
     kms_keys: Vec<crate::report_data::KmsKey>,
@@ -321,6 +323,8 @@ struct LegacyRuntimeIdentity {
     signer: String,
     #[serde(default)]
     tls_public_key: String,
+    #[serde(default)]
+    tls_exporter: String,
     #[serde(default)]
     nonce: String,
 }
@@ -346,6 +350,7 @@ fn read_report_data(evidence: &serde_json::Value, quote_b64: &str, nonce: &[u8],
     let mut a = Attested {
         signer: String::new(),
         tls_public_key: String::new(),
+        tls_exporter: String::new(),
         identity: Default::default(),
         kms_keys: Vec::new(),
         fresh: None,
@@ -395,6 +400,7 @@ fn read_report_data(evidence: &serde_json::Value, quote_b64: &str, nonce: &[u8],
 
     a.signer = parsed.signer;
     a.tls_public_key = parsed.tls_public_key;
+    a.tls_exporter = parsed.tls_exporter;
     a.identity = crate::identity_verify::IdentityVerification::read(&bytes, app_id, &a.signer, &a.tls_public_key);
     if !nonce.is_empty() {
         let echoed = crate::report_data::strip_hex(&parsed.nonce)
@@ -1069,7 +1075,7 @@ async fn fetch_evidence(tee_url: &str, app_id: &str, nonce: &[u8]) -> Result<Vec
                 .map_err(|e| anyhow!("connect {}: {}", tee_url, e))
         }
     };
-    let mut client = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+    let client = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
         // Evidence grows with the event log and with every KMS key an app takes; tonic's
         // default 4 MiB would refuse a busy node's. The scan allows the same 64 MiB.
         Ok(Ok(c)) => c.max_decoding_message_size(MAX_EVIDENCE_LEN),
@@ -1082,6 +1088,14 @@ async fn fetch_evidence(tee_url: &str, app_id: &str, nonce: &[u8]) -> Result<Vec
             )))
         }
     };
+    fetch_evidence_on(client, app_id, nonce).await
+}
+
+async fn fetch_evidence_on(
+    mut client: TappServiceClient<tonic::transport::Channel>,
+    app_id: &str,
+    nonce: &[u8],
+) -> Result<Vec<u8>, FetchError> {
     let resp = client
         .get_evidence(tonic::Request::new(GetEvidenceRequest {
             app_id: app_id.to_owned(),
@@ -1091,6 +1105,24 @@ async fn fetch_evidence(tee_url: &str, app_id: &str, nonce: &[u8]) -> Result<Vec
         .map_err(|e| FetchError::Failed(anyhow!("{}", e)))?
         .into_inner();
     Ok(resp.evidence)
+}
+
+/// A [`BoundChannel`](crate::pinned_tls::BoundChannel) to `url`, unauthenticated (the
+/// evidence fetched over it is what authenticates it), within [`CONNECT_TIMEOUT`].
+pub async fn bound_channel(url: &str) -> Result<crate::pinned_tls::BoundChannel> {
+    match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        crate::pinned_tls::bound_grpc_channel(url, Vec::new()),
+    )
+    .await
+    {
+        Ok(r) => r.map_err(|e| anyhow!(e)),
+        Err(_) => Err(anyhow!(
+            "connect {}: no answer within {}s",
+            url,
+            CONNECT_TIMEOUT.as_secs()
+        )),
+    }
 }
 
 /// The scan that relays evidence for nodes of a known registry. A node whose port is
@@ -1150,6 +1182,47 @@ async fn fetch_evidence_via_scan(
         .map_err(|e| anyhow!("scan evidence b64: {}", e))
 }
 
+/// Whether evidence is bound to the connection it was fetched over: whether its
+/// `runtime_data.tls_exporter` is this caller's exporter of that connection.
+///
+/// A TLS public key in the evidence says the TEE holds that key. It does not say the TEE is
+/// the other end of a given connection: whoever has a copy of the key completes the
+/// handshake as well, and can forward the caller's challenge to the genuine node and hand
+/// back its fresh evidence. The exporter is what tells the two apart — it is derived from
+/// one connection's handshake, so the node's answer to a relayer names the relayer's
+/// connection, not the caller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionBinding {
+    /// Not looked at: plaintext, a relay, or a connection this caller did not make itself.
+    NotChecked,
+    /// The evidence names this connection.
+    Bound,
+    /// The evidence names no connection: tapp-server before 0.12.0, or a request that did
+    /// not arrive over its TLS listener.
+    Absent,
+    /// The evidence names another connection. Something between this caller and the TEE
+    /// fetched it on its own connection and passed it on.
+    Mismatch,
+}
+
+impl ConnectionBinding {
+    /// `attested` as the evidence carries it, `ours` the exporter of the connection it came
+    /// over (`None`: not a bound connection).
+    pub fn of(attested: &str, ours: Option<&[u8]>) -> Self {
+        let Some(ours) = ours else {
+            return Self::NotChecked;
+        };
+        if attested.is_empty() {
+            return Self::Absent;
+        }
+        if crate::report_data::strip_hex(attested).eq_ignore_ascii_case(&hex::encode(ours)) {
+            Self::Bound
+        } else {
+            Self::Mismatch
+        }
+    }
+}
+
 /// Direct (no-chain) verification of a single server: fetch evidence, verify the quote
 /// via CoCo-AS, and report what the node attests. No on-chain reconciliation — used when
 /// the app is not (yet) registered on-chain, or to check one node directly.
@@ -1187,12 +1260,44 @@ pub struct DirectVerdict {
     pub replay_ok: bool,
     pub boot_chain: crate::refvalues::BootChain,
     pub td_debug: Option<bool>,
+    /// Whether the evidence names the connection it was fetched over. Meaningful only
+    /// together with the quote: see [`DirectVerdict::connection_unattested`].
+    pub connection: ConnectionBinding,
     pub note: String,
 }
 
 impl DirectVerdict {
     pub fn platform(&self) -> Platform {
         platform(&self.tcb_status, self.td_debug)
+    }
+
+    /// Why the connection the evidence came over cannot be taken to end in a TEE running a
+    /// published image, or `None` when it can — and then anything sent on that same
+    /// connection reaches that TEE and nothing else.
+    pub fn connection_unattested(&self) -> Option<&'static str> {
+        match self.connection {
+            ConnectionBinding::Bound => {}
+            ConnectionBinding::NotChecked => {
+                return Some("the evidence did not come over a TLS 1.3 connection of this caller")
+            }
+            ConnectionBinding::Absent => {
+                return Some("the node does not bind its evidence to the connection (tapp-server < 0.12.0)")
+            }
+            ConnectionBinding::Mismatch => {
+                return Some("the evidence names another connection: something between here and the TEE relayed it")
+            }
+        }
+        if !self.quote_ok {
+            return Some("the AS did not verify the quote");
+        }
+        if matches!(self.boot_chain, crate::refvalues::BootChain::NotChecked) {
+            return Some("boot reference values were not checked");
+        }
+        unattested_by(self.replay_ok, &self.platform(), &self.boot_chain)
+    }
+
+    pub fn connection_attested(&self) -> bool {
+        self.connection_unattested().is_none()
     }
 
     /// [`NodeVerdict::kms_keys_unattested`] without the signer, which direct mode has no
@@ -1236,9 +1341,83 @@ impl DirectVerdict {
     }
 }
 
+/// Verify one node directly. An `https://` server is reached over a
+/// [`BoundChannel`](crate::pinned_tls::BoundChannel), so the verdict also says whether its
+/// evidence names that connection ([`DirectVerdict::connection`]).
 pub async fn verify_node_direct(
     server: &str,
     app_id: &str,
+    as_endpoint: &str,
+    as_pubkey: Option<&str>,
+    policy_ids: &[String],
+    refs: Option<&[crate::refvalues::RefSet]>,
+) -> Result<DirectVerdict> {
+    let nonce = fresh_nonce();
+    let (raw, exporter) = if server.starts_with("https://") {
+        let bound = bound_channel(server).await?;
+        let client = TappServiceClient::new(bound.channel.clone())
+            .max_decoding_message_size(MAX_EVIDENCE_LEN);
+        (
+            fetch_evidence_on(client, app_id, &nonce).await?,
+            Some(bound.exporter),
+        )
+    } else {
+        (fetch_evidence(server, app_id, &nonce).await?, None)
+    };
+    evaluate_direct(
+        server,
+        app_id,
+        &raw,
+        &nonce,
+        exporter.as_ref().map(|e| e.as_slice()),
+        as_endpoint,
+        as_pubkey,
+        policy_ids,
+        refs,
+    )
+    .await
+}
+
+/// Verify the TEE at the other end of `bound`, over `bound` itself, so that the verdict is
+/// about that connection: when [`DirectVerdict::connection_attested`] holds, every later
+/// request on `bound.channel` reaches this TEE. `server` is only for display.
+///
+/// The channel refuses to re-dial (see [`BoundChannel`](crate::pinned_tls::BoundChannel)),
+/// so a verdict cannot silently outlive the connection it is about.
+pub async fn attest_connection(
+    bound: &crate::pinned_tls::BoundChannel,
+    server: &str,
+    app_id: &str,
+    as_endpoint: &str,
+    as_pubkey: Option<&str>,
+    policy_ids: &[String],
+    refs: Option<&[crate::refvalues::RefSet]>,
+) -> Result<DirectVerdict> {
+    let nonce = fresh_nonce();
+    let client =
+        TappServiceClient::new(bound.channel.clone()).max_decoding_message_size(MAX_EVIDENCE_LEN);
+    let raw = fetch_evidence_on(client, app_id, &nonce).await?;
+    evaluate_direct(
+        server,
+        app_id,
+        &raw,
+        &nonce,
+        Some(bound.exporter.as_slice()),
+        as_endpoint,
+        as_pubkey,
+        policy_ids,
+        refs,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_direct(
+    server: &str,
+    app_id: &str,
+    raw: &[u8],
+    nonce: &[u8],
+    exporter: Option<&[u8]>,
     as_endpoint: &str,
     as_pubkey: Option<&str>,
     policy_ids: &[String],
@@ -1267,26 +1446,26 @@ pub async fn verify_node_direct(
         replay_ok: false,
         boot_chain: crate::refvalues::BootChain::NotChecked,
         td_debug: None,
+        connection: ConnectionBinding::NotChecked,
         note: String::new(),
     };
 
-    let nonce = fresh_nonce();
-    let raw = fetch_evidence(server, app_id, &nonce).await?;
-    let j: serde_json::Value = serde_json::from_slice(&raw)?;
+    let j: serde_json::Value = serde_json::from_slice(raw)?;
     let quote_b64 = j["quote"].as_str().unwrap_or("");
     let cc_b64 = j["cc_eventlog"].as_str().unwrap_or("");
 
     // There is no on-chain signer to compare against here — the whole point of this path
     // is that the app may not be registered — so report what the node attested.
-    let attested = read_report_data(&j, quote_b64, &nonce, app_id);
+    let attested = read_report_data(&j, quote_b64, nonce, app_id);
     v.signer = attested.signer.clone();
     v.tls_public_key = attested.tls_public_key.clone();
     v.kms_keys = attested.kms_keys.clone();
     v.identity = attested.identity.clone();
     v.fresh = attested.fresh;
+    v.connection = ConnectionBinding::of(&attested.tls_exporter, exporter);
     v.note = attested.note.clone();
 
-    match verify_with_as(as_endpoint, as_pubkey, &raw, policy_ids).await {
+    match verify_with_as(as_endpoint, as_pubkey, raw, policy_ids).await {
         Ok(av) => {
             v.quote_ok = true;
             v.ear_status = av.ear_status;
@@ -1925,7 +2104,9 @@ mod tests {
                 boot_measurements: vec![], compose_hash: String::new(), images: vec![],
                 claimed_owner: None, trust_anchors: None, replay_ok: true,
                 boot_chain: crate::refvalues::BootChain::Matched("gcp/prod.json".into()),
-                td_debug: Some(false), note: parsed.note,
+                td_debug: Some(false),
+                connection: ConnectionBinding::NotChecked,
+                note: parsed.note,
             };
             assert_eq!(verdict.kms_keys_attested(), accepted);
         }
@@ -2388,5 +2569,115 @@ mod resumed_claim_tests {
     fn an_owner_changed_between_processes_is_inconsistent() {
         let log = log_of(&[ev("claim_config", "0xa", "https://s1"), ev("claim_resumed", "0xb", "https://s1")]);
         assert!(eventlog_claim_config_owner(&log).is_err());
+    }
+}
+
+#[cfg(test)]
+mod connection_binding_tests {
+    use super::{ConnectionBinding, DirectVerdict};
+    use crate::refvalues::BootChain;
+
+    /// A verdict whose quote, replay and platform all pass, on a published prod image.
+    fn verdict(connection: ConnectionBinding) -> DirectVerdict {
+        DirectVerdict {
+            server: "https://node.example:50052".into(),
+            signer: "0x11".into(),
+            tls_public_key: String::new(),
+            identity: Default::default(),
+            kms_keys: vec![],
+            kms_keys_logged_only: vec![],
+            kms_keys_unchecked: 0,
+            kms_keys_unrecorded: 0,
+            quote_ok: true,
+            fresh: Some(true),
+            ear_status: "affirming".into(),
+            tcb_status: "UpToDate".into(),
+            advisories: 0,
+            boot_executables: None,
+            boot_measurements: vec![],
+            compose_hash: String::new(),
+            images: vec![],
+            claimed_owner: None,
+            trust_anchors: None,
+            replay_ok: true,
+            boot_chain: BootChain::Matched("uki/v0.12.0/prod.json".into()),
+            td_debug: Some(false),
+            connection,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_bound_connection_to_a_verified_published_image_is_attested() {
+        assert!(verdict(ConnectionBinding::Bound).connection_attested());
+        for c in [
+            ConnectionBinding::NotChecked,
+            ConnectionBinding::Absent,
+            ConnectionBinding::Mismatch,
+        ] {
+            assert!(!verdict(c).connection_attested(), "{c:?} must not pass");
+        }
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.quote_ok = false;
+        assert!(
+            !v.connection_attested(),
+            "the binding is only as good as the quote"
+        );
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.boot_chain = BootChain::NotChecked;
+        assert!(
+            !v.connection_attested(),
+            "an unchecked image is not attested"
+        );
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.replay_ok = false;
+        assert!(!v.connection_attested());
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.td_debug = Some(true);
+        assert!(!v.connection_attested(), "a debug TD vouches for nothing");
+    }
+
+    const OURS: [u8; 32] = [0xab; 32];
+
+    #[test]
+    fn evidence_naming_this_connection_is_bound() {
+        let attested = format!("0x{}", hex::encode(OURS));
+        assert_eq!(
+            ConnectionBinding::of(&attested, Some(&OURS)),
+            ConnectionBinding::Bound
+        );
+        assert_eq!(
+            ConnectionBinding::of(
+                &attested.to_uppercase().replacen("0X", "0x", 1),
+                Some(&OURS)
+            ),
+            ConnectionBinding::Bound
+        );
+    }
+
+    #[test]
+    fn evidence_naming_another_connection_is_a_mismatch() {
+        let other = format!("0x{}", hex::encode([0xcd; 32]));
+        assert_eq!(
+            ConnectionBinding::of(&other, Some(&OURS)),
+            ConnectionBinding::Mismatch
+        );
+    }
+
+    #[test]
+    fn a_node_that_names_no_connection_is_absent_not_bound() {
+        assert_eq!(
+            ConnectionBinding::of("", Some(&OURS)),
+            ConnectionBinding::Absent
+        );
+    }
+
+    #[test]
+    fn without_a_connection_of_our_own_nothing_is_checked() {
+        let attested = format!("0x{}", hex::encode(OURS));
+        assert_eq!(
+            ConnectionBinding::of(&attested, None),
+            ConnectionBinding::NotChecked
+        );
     }
 }

@@ -47,6 +47,15 @@ pub const MAX_NONCE_LEN: usize = 64;
 /// request could grow both by megabytes.
 pub const MAX_MATERIAL_LEN: usize = 256;
 
+/// The label both ends of a connection derive [`RuntimeData::tls_exporter`] under
+/// (RFC 8446 §7.5, RFC 5705). Private-use labels begin with "EXPERIMENTAL" (RFC 5705 §4);
+/// a label of our own keeps this value apart from any other exporter the same connection
+/// might feed into something else.
+pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL-0g-tapp-evidence";
+
+/// Length of [`RuntimeData::tls_exporter`] in bytes. No context value is used.
+pub const TLS_EXPORTER_LEN: usize = 32;
+
 /// The object `report_data` is the hash of.
 ///
 /// Current producers always include `app_id`, `identities` and `key_commitments`
@@ -94,6 +103,21 @@ pub struct RuntimeData {
 
     /// The app's TEE-derived signer, `0x…`. This is the identity TappRegistry records.
     pub signer: String,
+
+    /// The TLS exporter of the connection this evidence was requested on, `0x…` and
+    /// [`TLS_EXPORTER_LEN`] bytes, under [`TLS_EXPORTER_LABEL`]. Present only when the
+    /// request reached the node's TLS listener (always TLS 1.3); absent on plaintext and
+    /// on the Unix socket.
+    ///
+    /// It binds this evidence to one connection. Both ends of a TLS 1.3 connection derive
+    /// the same value from that connection's handshake, and nobody else can — including
+    /// whoever holds the node's TLS private key, which only signs the handshake. So a
+    /// caller that finds its own exporter here knows the TEE is the other end of *its*
+    /// connection, not merely a holder of the attested key: someone who has the key and
+    /// relays the caller's challenge to the genuine node gets back the exporter of their
+    /// own connection to it, which matches nothing the caller derived.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_exporter: String,
 
     /// sha256 of the app's TLS public key, `0x…`. Reserved — populated once apps derive a
     /// TLS key, at which point this is what lets a client tie the certificate it was
@@ -435,6 +459,7 @@ impl RuntimeData {
                 format!("0x{}", hex::encode(nonce))
             },
             signer: format!("0x{}", hex::encode(signer_eth_address)),
+            tls_exporter: String::new(),
             tls_public_key: String::new(),
             kms_keys: Vec::new(),
         })
@@ -503,6 +528,28 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert!(!s.contains("nonce"), "got {}", s);
         assert!(!s.contains("tls_public_key"), "got {}", s);
+        assert!(!s.contains("tls_exporter"), "got {}", s);
+    }
+
+    #[test]
+    fn a_tls_exporter_is_committed_and_reads_back() {
+        let mut rd = RuntimeData::new(&SIGNER, b"chal").unwrap();
+        let (_, without) = rd.seal().unwrap();
+        rd.tls_exporter = format!("0x{}", "ef".repeat(TLS_EXPORTER_LEN));
+        let (bytes, with) = rd.seal().unwrap();
+        assert_ne!(
+            with, without,
+            "the exporter must change what the quote commits to"
+        );
+        let parsed: RuntimeData = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.tls_exporter, rd.tls_exporter);
+        // Sorted between signer and tls_public_key, as CoCo-AS's canonical JSON puts it.
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(
+            s.find("\"signer\"").unwrap() < s.find("\"tls_exporter\"").unwrap(),
+            "got {}",
+            s
+        );
     }
 
     #[test]
@@ -554,6 +601,7 @@ mod tests {
 
     fn full() -> RuntimeData {
         let mut rd = RuntimeData::new(&SIGNER, b"chal").unwrap();
+        rd.tls_exporter = format!("0x{}", "ef".repeat(32));
         rd.tls_public_key = format!("0x{}", "cd".repeat(32));
         rd.kms_keys = vec![
             KmsKey::of_secret("", &secret(1)).unwrap(),
