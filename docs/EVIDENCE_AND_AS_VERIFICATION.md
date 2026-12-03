@@ -115,7 +115,7 @@ report_data = sha512(runtime_data)
 | `kms_keys` | Legacy secp256k1 address/public-key declarations; new generic KMS retrievals do not populate this list |
 | `nonce` | the caller-supplied challenge (`--nonce`, ≤64 bytes), echoed back verbatim |
 | `signer` | the app's TEE-derived signer EVM address (20 bytes), i.e. the identity registered on-chain |
-| `tls_exporter` | ≥0.12.0, TLS listener only: the TLS 1.3 exporter (`EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on — see "Bound to the connection" below |
+| `tls_exporter` | ≥0.12.0: the TLS 1.3 exporter (`EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on — the node's TLS listener, or a connection app-tls terminated in front of the app — see "Bound to the connection" below |
 | `tls_public_key` | sha256 of the app's TLS public key (SubjectPublicKeyInfo); absent if the app has never requested a TLS key |
 
 **Current typed identities (≥0.11.1):** validate the app id, canonical
@@ -239,6 +239,11 @@ Returns an `attestation_token` (JWT / EAR format). Decode the payload and look a
 | `tdx.advisory_ids` | matched Intel security advisories (`INTEL-SA-xxxxx`) |
 | `tdx.quote.report_data` / `mr_td` / `rtmr_*` | measurements parsed by the AS, directly usable for the §④ reconciliation |
 
+> AS builds from late 2026 spell these with underscores — `ear_status`, `ear_trustworthiness_vector`
+> — and carry the quote's claims (`tcb_status`, `quote`, `td_attributes`, `uefi_event_logs`) under
+> `ear_attester_claims.claims` instead of `ear.veraison.annotated-evidence.tdx`. tapp-cli reads
+> both; a script of your own should too, since an AS on `:latest` changes under you.
+>
 > Verdict essentials: only `ear.status == affirming` means the quote is trusted. An `OutOfDate` TCB drives the `hardware` dimension
 > to ≥96 → `contraindicated` (the quote is genuine, but the platform firmware/microcode is outdated and the TCB needs upgrading).
 
@@ -278,7 +283,9 @@ v4 header = 48 bytes, **v5 header = 54 bytes**. Hardcoding `q[48:]` on a v5 quot
 The AS (§③) has already aligned and parsed correctly per version; just read the token's `submods.cpu0.ear.veraison.annotated-evidence.tdx.quote.body`:
 
 ```python
-qb = claims["submods"]["cpu0"]["ear.veraison.annotated-evidence"]["tdx"]["quote"]["body"]
+cpu0 = claims["submods"]["cpu0"]
+tdx = cpu0.get("ear.veraison.annotated-evidence", {}).get("tdx") or cpu0["ear_attester_claims"]["claims"]
+qb = tdx["quote"]["body"]
 report_data = qb["report_data"]   # v0.4.0+: sha512(runtime_data); older versions: first 20 bytes = signer
 mrtd        = qb["mr_td"]
 rtmr3       = qb["rtmr_3"]
@@ -540,7 +547,7 @@ clients that don't perform this check (browsers, anything using the system trust
 
 | | derived from | same after a restart? | what the evidence says |
 |---|---|---|---|
-| `local` (default) | this CVM's signer | **no** — the signer is re-derived on every boot | "this exact TEE instance" (strongest) |
+| `local` (default) | this CVM's signer | **no** — the signer is new at every boot, and every time tapp-server restarts | "this exact TEE instance" (strongest) |
 | `kms` | KMS derives from `(app_id, "tls")` | yes, and identical on every node of the app | "some TEE of this app" |
 
 If you want pinning, CT monitoring, or ACME renewal, you must use `kms` — `local` changes the public key on every restart, breaking all of those. Conversely,
@@ -556,13 +563,36 @@ connection's handshake and nobody else can (the key only signs the handshake). A
 two connections, so the evidence names its connection to the node, not yours:
 
 ```
-your exporter of this connection = E
-evidence fetched over this connection: runtime_data.tls_exporter = E'
-E == E'  →  the TEE is the other end of this connection; send on it, do not reconnect
+your exporter of this connection = E, the key the server presented on it = K
+evidence fetched over this connection: runtime_data.tls_exporter = E', runtime_data.tls_public_key = K'
+E == E' and K == K'  →  the TEE whose evidence this is, holding the key you connected with, is the
+                         other end of this connection; send on it, do not reconnect
 ```
 
-`tapp-cli --attest-connection` does this before any command; `verify-app` direct mode shows it
-as `connection :`. Any TLS 1.3 library exposes the exporter (Go `ExportKeyingMaterial`, Node
+The exporter says the connection ends in the TEE that produced the evidence. The key says which
+TEE that is: pin the one you mean, and the evidence has to attest that very key.
+`tapp-cli --attest-connection --tls-pin <the node's pin>` does this before any command (it
+refuses to run without the pin); `verify-app` direct mode shows it as `connection :`.
+
+Asked about an app (`verify-app --app-id <app>` against tapp-server), the evidence attests the
+app's key as K′, not the listener's, so K == K′ cannot hold. `verify-app` then fetches the node's
+own evidence on the same connection first: E == E′, K == K′ and a quote the AS verified say which
+TEE is at the other end. That TEE must also run a published tapp image that is not a dev one, on
+a platform that passes, with a log that replays: the socket has evidence made for any app naming
+any connection, so anything else at the other end — a dev image's operator has a shell — could
+have another node make the app's evidence for this connection and pass it on. Only then must the
+app's evidence, on that connection, name E (not none) and the app; otherwise `connection : ✗`.
+
+An app's own endpoint is a connection tapp-server never sees. app-tls, terminating TLS in front
+of the app, names it instead: it sends `GetEvidence` the exporter of the connection it was asked
+on (`GetEvidenceRequest.tls_exporter`), which tapp-server accepts **only over the Unix socket and
+only for an app** — over the network a caller could otherwise have the node vouch for any
+connection, and the node's own evidence names only connections the node terminated itself.
+`verify-app --endpoint https://host:port` checks an app that way, reconciled with the registry;
+[APP_TLS.md](APP_TLS.md) has the four steps for a client of your own. A process on the node
+that can open the socket can name any connection for any app — the socket is trusted that far
+already, since it hands out every app's key — so the binding proves the connection ends in this
+TEE, not in a particular container of it. Any TLS 1.3 library exposes the exporter (Go `ExportKeyingMaterial`, Node
 `exportKeyingMaterial`, rustls `export_keying_material`, OpenSSL
 `SSL_export_keying_material`); Python's `ssl` module does not, use pyOpenSSL. Label
 `EXPERIMENTAL-0g-tapp-evidence`, no context, 32 bytes. `docs/verify_app.py` fetches through

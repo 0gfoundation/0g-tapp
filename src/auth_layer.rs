@@ -374,7 +374,9 @@ fn classify(method_name: &str) -> Option<MethodPermission> {
         // request publishes a public key and a name, which the certificate it becomes
         // would publish anyway. It is the private key that makes the other one local.
         "GetEvidence" | "GetAppKey" | "GetAppInfo" | "ListApps" | "GetTaskStatus"
-        | "GetServiceStatus" | "GetTappInfo" | "GetAppCsr" => MethodPermission::Public,
+        | "GetServiceStatus" | "GetTappInfo" | "GetAppCsr"
+        // A certificate is public by definition; app-tls asks for it over the socket.
+        | "GetAppCert" => MethodPermission::Public,
 
         // Key material and app-facing infrastructure lookups. Socket only.
         "GetAppSecretKey" | "GetAppSigner" | "GetSecretResource" | "GetAppTlsCert" | "ResolveAppIdentity" => {
@@ -393,6 +395,10 @@ fn classify(method_name: &str) -> Option<MethodPermission> {
         // which KMS key it will accept. Owner authority is the right level — the owner
         // can already start arbitrary apps — but it must not be reachable unsigned.
         | "UpdateTrustAnchors"
+        // Changes what the app's clients are shown: a deployment act, like StartApp. The
+        // certificate must carry the app's attested key, so the worst a wrong one does is
+        // fail browsers' name checks — but that is still the owner's call to make.
+        | "SetAppCert"
         | "AddToWhitelist"
         | "RemoveFromWhitelist"
         | "ListWhitelist"
@@ -760,12 +766,10 @@ mod signed_body_tests {
         let mut over_tls = request("GetAppSecretKey", frame(&[]), "", 0, None);
         over_tls
             .extensions_mut()
-            .insert(crate::tls_listener::BoundConnectInfo {
-                tcp: tonic::transport::server::TcpConnectInfo {
-                    local_addr: None,
-                    remote_addr: None,
-                },
-                exporter: crate::tls_listener::TlsExporter([0u8; 32]),
+            .insert(tapp_common::bound_tls::server::BoundConnectInfo {
+                local_addr: None,
+                remote_addr: None,
+                exporter: tapp_common::bound_tls::Exporter([0u8; 32]),
             });
         let resp = svc.call(over_tls).await.unwrap();
         assert_eq!(

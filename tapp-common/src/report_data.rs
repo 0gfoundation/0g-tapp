@@ -47,15 +47,6 @@ pub const MAX_NONCE_LEN: usize = 64;
 /// request could grow both by megabytes.
 pub const MAX_MATERIAL_LEN: usize = 256;
 
-/// The label both ends of a connection derive [`RuntimeData::tls_exporter`] under
-/// (RFC 8446 §7.5, RFC 5705). Private-use labels begin with "EXPERIMENTAL" (RFC 5705 §4);
-/// a label of our own keeps this value apart from any other exporter the same connection
-/// might feed into something else.
-pub const TLS_EXPORTER_LABEL: &[u8] = b"EXPERIMENTAL-0g-tapp-evidence";
-
-/// Length of [`RuntimeData::tls_exporter`] in bytes. No context value is used.
-pub const TLS_EXPORTER_LEN: usize = 32;
-
 /// The object `report_data` is the hash of.
 ///
 /// Current producers always include `app_id`, `identities` and `key_commitments`
@@ -104,10 +95,10 @@ pub struct RuntimeData {
     /// The app's TEE-derived signer, `0x…`. This is the identity TappRegistry records.
     pub signer: String,
 
-    /// The TLS exporter of the connection this evidence was requested on, `0x…` and
-    /// [`TLS_EXPORTER_LEN`] bytes, under [`TLS_EXPORTER_LABEL`]. Present only when the
-    /// request reached the node's TLS listener (always TLS 1.3); absent on plaintext and
-    /// on the Unix socket.
+    /// The TLS exporter of the connection this evidence was requested on, `0x…`, as
+    /// [`crate::bound_tls::Exporter`]. Present when the request reached the node's TLS
+    /// listener (always TLS 1.3), or came over the Unix socket from a TLS terminator in front
+    /// of the app (app-tls) naming the connection it was asked on; absent otherwise.
     ///
     /// It binds this evidence to one connection. Both ends of a TLS 1.3 connection derive
     /// the same value from that connection's handshake, and nobody else can — including
@@ -535,7 +526,7 @@ mod tests {
     fn a_tls_exporter_is_committed_and_reads_back() {
         let mut rd = RuntimeData::new(&SIGNER, b"chal").unwrap();
         let (_, without) = rd.seal().unwrap();
-        rd.tls_exporter = format!("0x{}", "ef".repeat(TLS_EXPORTER_LEN));
+        rd.tls_exporter = format!("0x{}", "ef".repeat(crate::bound_tls::EXPORTER_LEN));
         let (bytes, with) = rd.seal().unwrap();
         assert_ne!(
             with, without,

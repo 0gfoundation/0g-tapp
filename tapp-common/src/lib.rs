@@ -9,6 +9,8 @@ pub mod report_data;
 pub mod identity;
 pub mod identity_verify;
 pub mod kms;
+pub mod bound_tls;
+pub mod domain_cert;
 pub mod pinned_tls;
 pub mod scan;
 pub mod refvalues;

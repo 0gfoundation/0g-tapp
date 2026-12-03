@@ -2,13 +2,13 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tapp_common::proto::{
     tapp_service_client::TappServiceClient, AddToWhitelistRequest, ClaimConfigRequest,
-    DockerLoginRequest, DockerLogoutRequest, GetAppContainerStatusRequest, GetAppCsrRequest,
-    GetAppInfoRequest, GetAppKeyRequest, GetAppLogsRequest, GetAppSecretKeyRequest,
-    GetAppTlsCertRequest, GetEvidenceRequest, GetSecretResourceRequest, GetServiceLogsRequest,
-    GetServiceStatusRequest, GetTappInfoRequest, GetTaskStatusRequest, ListAppsRequest,
-    ListWhitelistRequest, MountFile, PruneImagesRequest, RemoveFromWhitelistRequest,
-    StartAppRequest, StartServiceRequest, StopAppRequest, StopServiceRequest,
-    UpdateTrustAnchorsRequest, WithdrawBalanceRequest,
+    DockerLoginRequest, DockerLogoutRequest, GetAppCertRequest, GetAppContainerStatusRequest,
+    GetAppCsrRequest, GetAppInfoRequest, GetAppKeyRequest, GetAppLogsRequest,
+    GetAppSecretKeyRequest, GetAppTlsCertRequest, GetEvidenceRequest, GetSecretResourceRequest,
+    GetServiceLogsRequest, GetServiceStatusRequest, GetTappInfoRequest, GetTaskStatusRequest,
+    ListAppsRequest, ListWhitelistRequest, MountFile, PruneImagesRequest,
+    RemoveFromWhitelistRequest, SetAppCertRequest, StartAppRequest, StartServiceRequest,
+    StopAppRequest, StopServiceRequest, UpdateTrustAnchorsRequest, WithdrawBalanceRequest,
 };
 use tonic::{metadata::MetadataValue, Request};
 
@@ -22,13 +22,30 @@ static TLS_PIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new()
 
 /// --attest-connection: verify the https:// server's evidence over the connection the
 /// command then uses, and refuse to send anything unless it is bound to that connection.
+/// Always together with --tls-pin (checked in `run`).
 static ATTEST_CONNECTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The node --attest-connection attested first in this run (its signer). A command opens
+/// several connections, each attested on its own; every one must reach this same node, or a
+/// command could be split across different genuine nodes. The pin already says which node;
+/// this also holds if a pin list ever names more than one.
+static ATTESTED_NODE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// --legacy-sign: sign `Method:timestamp` instead of binding the request body.
 /// Only for tapp-server < 0.9.0. Never chosen automatically — falling back on
 /// failure would let anyone who can make a request fail obtain the weaker
 /// signature, which is the one that can be reused with a different body.
 static LEGACY_SIGN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The peer `verify-app` connects to: the --tls-pin one if given, otherwise any — the
+/// evidence fetched over the connection is what it reports on, and in chain mode the
+/// registry says which signers are the app's.
+fn peer_to_accept() -> tapp_common::bound_tls::Peer {
+    match TLS_PIN.get().cloned().flatten() {
+        Some(pin) => tapp_common::bound_tls::Peer::Pinned(vec![pin]),
+        None => tapp_common::bound_tls::Peer::Any,
+    }
+}
 
 /// Accept the pin as `sha256//<base64>` (what scan's /cert and curl use) or as
 /// hex (with or without 0x), normalize to the lowercase hex pinned_tls expects.
@@ -80,10 +97,14 @@ async fn create_client(
     }
 
     let client = if attest {
-        let pins = TLS_PIN.get().cloned().flatten().into_iter().collect();
-        let bound = tapp_common::pinned_tls::bound_grpc_channel(server, pins)
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        // The pin says which node; the evidence, that it is a genuine TEE holding that key.
+        let pin = TLS_PIN.get().cloned().flatten().ok_or(ATTEST_NEEDS_PIN)?;
+        let bound = tapp_common::bound_tls::grpc::bound_grpc_channel(
+            server,
+            tapp_common::bound_tls::Peer::Pinned(vec![pin]),
+        )
+        .await
+        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         attest_connection(&bound, server).await?;
         TappServiceClient::new(bound.channel)
     } else if let Some(path) = unix_path {
@@ -129,29 +150,53 @@ async fn create_client(
     Ok(client)
 }
 
-/// The AS --attest-connection asks when TAPP_AS_ENDPOINT is not set: the same default as
-/// `verify-app --as-endpoint`.
-const DEFAULT_AS_ENDPOINT: &str = "https://tappscan.0g.ai:50004";
+/// Why --attest-connection is refused without --tls-pin.
+const ATTEST_NEEDS_PIN: &str = "--attest-connection needs --tls-pin <the node's pin>: the \
+     evidence proves a genuine TEE holding that key is at the other end, the pin says which \
+     TEE — anyone can run a genuine one";
+
+/// Why --attest-connection is refused with --insecure.
+const ATTEST_NOT_INSECURE: &str = "--attest-connection cannot be combined with --insecure: \
+     it checks the node's key itself, against --tls-pin";
+
+/// What an unpinned AS the caller named in place of the default is trusted for: said, not
+/// refused, since naming it was their decision — for looking only.
+fn chosen_as_reminder(endpoint: &str) -> String {
+    format!(
+        "⚠️  The AS at {endpoint} is not pinned: its verdict is shown because you named it — an \
+         AS you trust, your own perhaps. That trusts the network path to it too, where anyone \
+         could forge the verdict, unless you reach it through a tunnel or over https:// with \
+         --as-pubkey / TAPP_AS_PUBKEY. Nothing is sent on it: --attest-connection refuses it, \
+         and --endpoint does not call a connection ATTESTED through it."
+    )
+}
 
 /// Verify, over `bound` itself, that the other end of it is a TEE running a published image,
 /// and refuse otherwise. On success every request on `bound.channel` reaches that TEE.
 async fn attest_connection(
-    bound: &tapp_common::pinned_tls::BoundChannel,
+    bound: &tapp_common::bound_tls::grpc::BoundChannel,
     server: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tapp_common::refvalues;
-    let as_endpoint =
-        std::env::var("TAPP_AS_ENDPOINT").unwrap_or_else(|_| DEFAULT_AS_ENDPOINT.to_string());
+    use tapp_common::verify::{AsTrust, DEFAULT_AS_ENDPOINT};
+    let as_endpoint = std::env::var("TAPP_AS_ENDPOINT")
+        .ok()
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| DEFAULT_AS_ENDPOINT.to_string());
     let as_pubkey = std::env::var("TAPP_AS_PUBKEY")
         .ok()
         .filter(|k| !k.is_empty());
     // Unpinned, the AS's verdict could come from whoever is on the path to the AS, and this
-    // check would be only as good as that path. A check that can be forged is refused
-    // rather than reported with a warning nobody reads before sending their secrets.
-    if !as_endpoint.starts_with("https://") || as_pubkey.is_none() {
+    // check would be only as good as that path. A check that can be forged is refused rather
+    // than reported with a warning nobody reads before sending their secrets — even for an AS
+    // the caller named, which a tunnel puts on this machine.
+    if !AsTrust::of(&as_endpoint, as_pubkey.as_deref()).vouches() {
         return Err(format!(
-            "--attest-connection needs an authenticated AS: set TAPP_AS_PUBKEY to the pin of \
-             {as_endpoint} (docs/TAPPSCAN.md), with an https:// TAPP_AS_ENDPOINT"
+            "--attest-connection sends on the AS's word, so it needs the AS pinned or on this \
+             machine, and {as_endpoint} is neither: set TAPP_AS_PUBKEY to its pin (the default \
+             AS's is in docs/TAPPSCAN.md), or run an AS of your own (0g-tapp-verifier \
+             tdx-boot-chain/) and set TAPP_AS_ENDPOINT=127.0.0.1:50004 — through an SSH tunnel \
+             if it runs elsewhere"
         )
         .into());
     }
@@ -167,14 +212,32 @@ async fn attest_connection(
         bound,
         server,
         "",
-        &as_endpoint,
-        as_pubkey.as_deref(),
-        &[],
-        Some(loaded.sets.as_slice()),
+        tapp_common::verify::AsCheck {
+            endpoint: &as_endpoint,
+            pubkey: as_pubkey.as_deref(),
+            policy_ids: &[],
+            refs: Some(loaded.sets.as_slice()),
+        },
     )
     .await?;
     if let Some(why) = d.connection_unattested() {
         return Err(format!("--attest-connection: refusing to use {server}: {why}").into());
+    }
+    {
+        let mut first = ATTESTED_NODE.lock().unwrap_or_else(|e| e.into_inner());
+        match first.as_deref() {
+            None => *first = Some(d.signer.clone()),
+            Some(s) if s.eq_ignore_ascii_case(&d.signer) => return Ok(()),
+            Some(s) => {
+                return Err(format!(
+                    "--attest-connection: {server} answered as node {} on this connection, but \
+                     as node {s} on an earlier one — refusing to split one command across \
+                     two nodes",
+                    d.signer
+                )
+                .into())
+            }
+        }
     }
     eprintln!(
         "🔗 {server}: the TEE at the other end of this connection is attested — node signer {}, \
@@ -230,11 +293,15 @@ struct Cli {
 
     /// Before sending anything to the https:// server, verify its evidence over the very
     /// connection the command then uses, and refuse unless that evidence names this
-    /// connection (tapp-server >= 0.12.0, TLS 1.3). Stronger than --tls-pin: a pin proves the
-    /// peer holds the attested key, this proves the peer IS the attested TEE — a copy of the
-    /// key on another machine cannot pass it. Needs the AS and its pin in TAPP_AS_ENDPOINT
-    /// (default https://tappscan.0g.ai:50004) and TAPP_AS_PUBKEY (docs/TAPPSCAN.md); checks
-    /// the boot chain against the published reference values. One AS call per command.
+    /// connection and attests the key it was made with (tapp-server >= 0.12.0, TLS 1.3).
+    /// Needs --tls-pin <the node's pin>: the pin says which node, this proves it is that node
+    /// itself, a TEE running a published tapp image — a copy of the key on another machine
+    /// cannot pass it. Not with --insecure. Every connection a command opens is attested, and
+    /// all must reach the same node. Needs the AS pinned — TAPP_AS_ENDPOINT (default
+    /// https://tappscan.0g.ai:50004) and TAPP_AS_PUBKEY (docs/TAPPSCAN.md) — or on this machine
+    /// (TAPP_AS_ENDPOINT=127.0.0.1:50004, no pin; an AS of your own elsewhere through an SSH
+    /// tunnel). Checks the boot chain against the published reference values. One AS call per
+    /// connection (start-app makes several).
     #[arg(long, global = true)]
     attest_connection: bool,
 
@@ -408,11 +475,12 @@ enum Commands {
         contract: Option<String>,
         /// CoCo Attestation Service gRPC endpoint (https://host:port; a bare host:port is
         /// plaintext). Default: the mainnet scan's AS, which verifies quotes from either
-        /// network
+        /// network. An AS you name here, your own perhaps (0g-tapp-verifier
+        /// tdx-boot-chain/), is taken without --as-pubkey: see there
         #[arg(
             long,
             env = "TAPP_AS_ENDPOINT",
-            default_value = "https://tappscan.0g.ai:50004"
+            default_value = tapp_common::verify::DEFAULT_AS_ENDPOINT
         )]
         as_endpoint: String,
 
@@ -422,7 +490,12 @@ enum Commands {
         /// The AS is a TEE serving a self-signed certificate, so this REPLACES
         /// certificate-authority validation rather than adding to it. Without it the
         /// connection is encrypted but unauthenticated — anyone on the path can return any
-        /// verdict — so the output warns and the result is never better than ⚠️.
+        /// verdict. For the default AS the output then warns and the result is never better
+        /// than ⚠️. An AS you named with --as-endpoint is shown without it, since you chose
+        /// it, with a reminder that this trusts the path to it as well — but nothing is sent
+        /// on it: --endpoint says ATTESTED, and --attest-connection proceeds, only with the AS
+        /// pinned or on this machine (a tunnel to it counts). Not needed for an AS on this
+        /// machine.
         #[arg(long, env = "TAPP_AS_PUBKEY")]
         as_pubkey: Option<String>,
         /// AS policy id to enforce (enables boot-chain check). Empty = AS default
@@ -438,6 +511,14 @@ enum Commands {
         /// (known registries only). Transport only: nothing it returns is trusted.
         #[arg(long, hide = true, requires = "contract")]
         relay: Option<String>,
+        /// Verify the app through its own endpoint (`https://host:port`, with app-tls in
+        /// front of the app) rather than its nodes' teeUrls: over one TLS 1.3 connection,
+        /// whose evidence must name that connection, attest the key it was made with, and
+        /// reconcile with a registered node of the app. This checks what the app's clients
+        /// reach, which a teeUrl does not. Chain mode only (--rpc-url, --contract); --tls-pin
+        /// applies, but is not needed: the registry says which nodes are the app's.
+        #[arg(long, requires = "contract")]
+        endpoint: Option<String>,
     },
     /// List all apps currently on the server
     ListApps,
@@ -504,6 +585,44 @@ enum Commands {
         domain: String,
 
         /// Write the request here instead of printing it
+        #[arg(long)]
+        out: Option<String>,
+    },
+
+    /// Install a certificate a CA issued for the app's own domain names, for app-tls to
+    /// present — no restart. Owner only.
+    ///
+    /// For a certificate app-tls does not get by itself: one domain over several nodes (get
+    /// it on one with get-app-cert --from, install it on the others), another CA, a renewal
+    /// by hand. It must carry the app's attested TLS key (issue it from get-app-csr); app-tls
+    /// checks its names, chain and dates before presenting it.
+    SetAppCert {
+        /// Application ID
+        #[arg(short, long)]
+        app_id: String,
+
+        /// The chain, leaf first (fullchain.pem)
+        #[arg(long)]
+        cert: String,
+    },
+
+    /// Show the certificate installed for the app's own domain names (set-app-cert) — or,
+    /// with --from, the one an endpoint presents, e.g. to install it on another node.
+    GetAppCert {
+        /// Application ID: ask the node at --server
+        #[arg(short, long, required_unless_present = "from")]
+        app_id: Option<String>,
+
+        /// Read the chain an endpoint (https://host:port) presents instead, as a browser
+        /// receives it
+        #[arg(long, requires = "domain", conflicts_with = "app_id")]
+        from: Option<String>,
+
+        /// The name to ask the endpoint for (with --from)
+        #[arg(long)]
+        domain: Option<String>,
+
+        /// Write the chain here (PEM)
         #[arg(long)]
         out: Option<String>,
     },
@@ -998,6 +1117,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    if cli.attest_connection {
+        let refused = if pin.is_none() {
+            Some(ATTEST_NEEDS_PIN)
+        } else if cli.insecure {
+            Some(ATTEST_NOT_INSECURE)
+        } else {
+            None
+        };
+        if let Some(why) = refused {
+            eprintln!("✗ {why}");
+            std::process::exit(2);
+        }
+    }
     let _ = TLS_PIN.set(pin);
     let _ = ATTEST_CONNECTION.set(cli.attest_connection);
 
@@ -1085,6 +1217,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             policy_ids,
             reference_values,
             relay,
+            endpoint,
         } => {
             verify_app_cmd(
                 &cli.server,
@@ -1096,6 +1229,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &policy_ids,
                 relay.as_deref(),
                 reference_values.as_deref(),
+                endpoint.as_deref(),
             )
             .await?;
         }
@@ -1126,6 +1260,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             out,
         } => {
             get_app_csr(&cli.server, app_id, domain, out).await?;
+        }
+        Commands::SetAppCert { app_id, cert } => {
+            let private_key = require_private_key(&cli.private_key)?;
+            set_app_cert(&cli.server, app_id, cert, private_key).await?;
+        }
+        Commands::GetAppCert {
+            app_id,
+            from,
+            domain,
+            out,
+        } => {
+            get_app_cert(&cli.server, app_id, from, domain, out).await?;
         }
         Commands::GetAppTlsCert {
             app_id,
@@ -2698,17 +2844,13 @@ fn print_connection_binding(
     label_width: usize,
 ) {
     use tapp_common::verify::ConnectionBinding;
-    let line = match c {
-        ConnectionBinding::NotChecked => return,
-        ConnectionBinding::Bound => "✓ the evidence names this TLS 1.3 connection",
-        ConnectionBinding::Absent => {
-            "- not bound to the connection (tapp-server < 0.12.0); the TLS key above is all \
-             that ties the node to its endpoint"
-        }
-        ConnectionBinding::Mismatch => {
-            "✗ the evidence names another connection: something between here and the TEE \
-             fetched it and passed it on"
-        }
+    let line = match (c, c.problem()) {
+        (ConnectionBinding::NotChecked, _) => return,
+        (_, None) => "✓ the evidence names this TLS 1.3 connection".to_string(),
+        // Older servers: not a failure, but nothing more than the TLS key ties the TEE to
+        // the endpoint.
+        (ConnectionBinding::Absent, Some(why)) => format!("- {why}"),
+        (_, Some(why)) => format!("✗ {why}"),
     };
     println!("{}{:<w$}: {}", indent, "connection", line, w = label_width);
 }
@@ -3039,6 +3181,7 @@ async fn verify_app_cmd(
     policy_ids: &[String],
     relay: Option<&str>,
     reference_values: Option<&str>,
+    endpoint: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use tapp_common::refvalues;
     // With --policy-ids the AS also judges the boot chain, against whatever is registered
@@ -3047,15 +3190,22 @@ async fn verify_app_cmd(
 
     // The token is read, not signature-checked: the pinned channel is the only thing that
     // makes "the AS said so" true. Unpinned, every verdict below could come from whoever
-    // sits on the path, so it is said up front and the result is capped at ⚠️.
-    let as_pinned = as_endpoint.starts_with("https://") && as_pubkey.is_some_and(|k| !k.is_empty());
-    if !as_pinned {
-        println!(
+    // sits on the path. For the default AS, which nobody chose, that is said up front and the
+    // result is capped at ⚠️; an AS the caller named is their choice, and they are reminded
+    // what it trusts.
+    use tapp_common::verify::AsTrust;
+    let as_trust = AsTrust::of(as_endpoint, as_pubkey);
+    let as_trusted = as_trust.shown();
+    match as_trust {
+        AsTrust::Authenticated => {}
+        AsTrust::Chosen => println!("{}\n", chosen_as_reminder(as_endpoint)),
+        AsTrust::Unauthenticated => println!(
             "⚠️  The AS at {} is NOT authenticated (no --as-pubkey / TAPP_AS_PUBKEY): anyone on \
              the path could forge the quote and boot-chain verdicts below. The current pin for \
-             the default AS is in docs/TAPPSCAN.md.\n",
+             the default AS is in docs/TAPPSCAN.md; an AS you name with --as-endpoint, your own \
+             perhaps, is taken without one.\n",
             as_endpoint
-        );
+        ),
     }
 
     let loaded = match reference_values {
@@ -3087,10 +3237,82 @@ async fn verify_app_cmd(
         }
     };
 
+    if let Some(endpoint) = endpoint {
+        let (Some(rpc_url), Some(contract)) = (rpc_url.as_deref(), contract.as_deref()) else {
+            return Err(
+                "--endpoint reconciles what answers with the app's on-chain \
+                        registration: give --rpc-url and --contract"
+                    .into(),
+            );
+        };
+        let check = tapp_common::verify::AsCheck {
+            endpoint: as_endpoint,
+            pubkey: as_pubkey,
+            policy_ids,
+            refs,
+        };
+        let (n, _bound) = tapp_common::verify::verify_app_endpoint(
+            endpoint,
+            peer_to_accept(),
+            rpc_url,
+            contract,
+            app_id,
+            check,
+        )
+        .await?;
+        let mainnet = tapp_common::onchain::chain_id(rpc_url).await?
+            == tapp_common::onchain::MAINNET_CHAIN_ID;
+        println!(
+            "Verifying app: {}  through its endpoint {}",
+            app_id, endpoint
+        );
+        let printed = print_node_verdict(&n, show_policy, mainnet);
+        let conflicts = n.kms_key_conflicts();
+        print_kms_key_conflicts(&conflicts);
+        let identity_conflicts = typed_identity_conflicts(
+            std::iter::once(&n.identity).filter(|_| n.identity_attested()),
+        );
+        print_typed_identity_conflicts(&identity_conflicts);
+        let unattested = n.connection_unattested();
+        let platform = n.platform();
+        println!(
+            "\nResult: connection {} ; boot chain {} ; platform {}{}{}",
+            match unattested {
+                None => "ATTESTED ✅".to_string(),
+                Some(why) => format!("NOT attested ❌ ({why})"),
+            },
+            boot_chain_summary([&n.boot_chain], mainnet),
+            platform_word(&platform),
+            if printed.kms_unchecked {
+                " ; kms keys from an unchecked KMS ⚠️"
+            } else {
+                ""
+            },
+            if as_trusted {
+                ""
+            } else {
+                " ; AS unauthenticated ⚠️"
+            }
+        );
+        // connection_unattested covers the binding, the registry, the platform and the
+        // image; what printing failed covers the rest (keys, typed identities, owner).
+        let failed = !printed.ok
+            || unattested.is_some()
+            || !conflicts.is_empty()
+            || !identity_conflicts.is_empty();
+        let warned = printed.identity_warned
+            || !as_trusted
+            || printed.kms_unchecked
+            || boot_chain_warns(&n.boot_chain)
+            || matches!(platform, tapp_common::verify::Platform::Warn(_));
+        std::process::exit(exit_status(failed, warned));
+    }
+
     // Direct mode: no --contract → verify the single --server node without chain reconciliation.
     if contract.is_none() {
         let d = tapp_common::verify::verify_node_direct(
             server,
+            peer_to_accept(),
             app_id,
             as_endpoint,
             as_pubkey,
@@ -3173,7 +3395,7 @@ async fn verify_app_cmd(
             } else {
                 ""
             },
-            if as_pinned {
+            if as_trusted {
                 ""
             } else {
                 " ; AS unauthenticated ⚠️"
@@ -3189,14 +3411,20 @@ async fn verify_app_cmd(
             || !identity_conflicts.is_empty()
             || !d.replay_ok
             || d.fresh == Some(false)
-            || d.connection == tapp_common::verify::ConnectionBinding::Mismatch
+            || matches!(
+                d.connection,
+                tapp_common::verify::ConnectionBinding::Mismatch
+                    | tapp_common::verify::ConnectionBinding::OtherApp
+                    | tapp_common::verify::ConnectionBinding::OtherKey
+                    | tapp_common::verify::ConnectionBinding::NodeUnattested
+            )
             || !conflicts.is_empty()
             || kms_unrecorded
             || kms_freshness_failed
             || matches!(d.boot_chain, refvalues::BootChain::Unknown { .. })
             || matches!(platform, tapp_common::verify::Platform::Fail(_));
         let warned = identity_warned
-            || !as_pinned
+            || !as_trusted
             || kms_unchecked
             || boot_chain_warns(&d.boot_chain)
             || matches!(platform, tapp_common::verify::Platform::Warn(_));
@@ -3222,7 +3450,6 @@ async fn verify_app_cmd(
     let mainnet =
         tapp_common::onchain::chain_id(&rpc_url).await? == tapp_common::onchain::MAINNET_CHAIN_ID;
 
-    let yn = |b: bool| if b { "✓" } else { "✗" };
     println!(
         "Verifying app: {}  ({} node(s))",
         verdict.app_id,
@@ -3232,107 +3459,10 @@ async fn verify_app_cmd(
     let mut kms_unchecked = false;
     let mut identity_warned = false;
     for n in &verdict.nodes {
-        let reconciled = n.reconciled();
-        all_ok &= reconciled;
-        println!("\n  node {}", n.signer);
-        println!("    teeUrl     : {}", n.tee_url);
-        if let Some(r) = &n.relayed_by {
-            println!(
-                "    evidence   : the node did not answer here; relayed by {}",
-                r
-            );
-            println!(
-                "                 (transport only — everything below is checked here, and the"
-            );
-            println!("                 quote must echo the challenge sent for it)");
-        }
-        if !n.reachable {
-            println!("    ✗ unreachable / {}", n.note);
-            all_ok = false;
-            continue;
-        }
-        print_as_line(&n.tcb_status, n.advisories, n.replay_ok, "    ", 11);
-        print_platform(&n.platform(), "    ", 11);
-        if show_policy {
-            println!("    AS policy  : ear.status={}", n.ear_status);
-            if let Some(l) = boot_chain_line(n.boot_executables, true) {
-                println!("    {}", l);
-            }
-        }
-        print_boot_chain(&n.boot_chain, &n.boot_measurements, mainnet, "    ", 11);
-        let owner_str = match &n.owner_claim {
-            Some(Ok(_)) => "✓",
-            Some(Err(_)) => "✗",
-            None => "?",
-        };
-        println!(
-            "    reconcile  : signer{} compose{} volumes{} image{} owner{}",
-            yn(n.signer_ok),
-            yn(n.compose_ok),
-            yn(n.volumes_ok),
-            yn(n.image_ok),
-            owner_str
-        );
-        println!(
-            "    fresh      : {}",
-            match n.fresh {
-                Some(true) => "✓ the quote echoes the challenge sent for it",
-                Some(false) =>
-                    "✗ the quote echoes a different challenge — not produced for this request",
-                None if n.relayed_by.is_some() =>
-                    "✗ unproven (server predates challenges) — a relay could be replaying it",
-                None => "? unproven (server predates challenges)",
-            }
-        );
-        print_tls_binding(&n.tls_public_key, "    ", 11);
-        let (warned, failed) =
-            print_typed_identity(&n.identity, n.identity_unattested(), "    ", 11);
-        identity_warned |= warned;
-        all_ok &= !failed;
-        let (warned, failed) = print_kms_keys(
-            &n.kms_keys,
-            n.kms_keys_logged_only.len(),
-            n.kms_keys_unattested(),
-            n.kms_keys_unchecked,
-            n.kms_keys_unrecorded,
-            "    ",
-            11,
-        );
-        kms_unchecked |= warned;
-        all_ok &= !failed;
-        if let Some(Err(claimed)) = &n.owner_claim {
-            println!(
-                "    owner      : ✗ claim_config says {} but on-chain owner differs",
-                claimed
-            );
-            all_ok = false;
-        } else if let Some(Ok(claimed)) = &n.owner_claim {
-            println!("    owner      : ✓ {}", claimed);
-        } else {
-            println!("    owner      : ? no claim_config event in eventlog");
-        }
-        print_trust_anchors(n.trust_anchors.as_ref(), "    ", 11);
-        if n.trust_anchors
-            .as_ref()
-            .is_some_and(|a| a.resumed_differently)
-        {
-            all_ok = false;
-        }
-        if n.app_resumed_differently {
-            println!(
-                "    resumed    : ✗ a restarted tapp-server took over state for this app that is not \
-                 what this boot last measured for it — its state file was written by something else"
-            );
-        }
-        if !n.note.is_empty() {
-            println!("    note       : {}", n.note);
-        }
-        println!(
-            "    => reconcile {} ; boot chain {} ; platform {}",
-            if reconciled { "PASS" } else { "FAIL" },
-            boot_chain_word(&n.boot_chain, mainnet),
-            platform_word(&n.platform())
-        );
+        let printed = print_node_verdict(n, show_policy, mainnet);
+        all_ok &= printed.ok;
+        kms_unchecked |= printed.kms_unchecked;
+        identity_warned |= printed.identity_warned;
     }
     // One key per app and material is the KMS's whole promise, so a material with two keys
     // fails the app, whichever node holds the odd one.
@@ -3384,7 +3514,7 @@ async fn verify_app_cmd(
         } else {
             ""
         },
-        if as_pinned {
+        if as_trusted {
             ""
         } else {
             " ; AS unauthenticated ⚠️"
@@ -3400,13 +3530,134 @@ async fn verify_app_cmd(
             .iter()
             .any(|p| matches!(p, tapp_common::verify::Platform::Fail(_)));
     let warned = identity_warned
-        || !as_pinned
+        || !as_trusted
         || kms_unchecked
         || chains.iter().any(|c| boot_chain_warns(c))
         || platforms
             .iter()
             .any(|p| matches!(p, tapp_common::verify::Platform::Warn(_)));
     std::process::exit(exit_status(failed, warned));
+}
+
+/// What printing one node found, for the summary.
+struct NodePrinted {
+    /// Reconciled, and nothing printed failed it.
+    ok: bool,
+    kms_unchecked: bool,
+    identity_warned: bool,
+}
+
+/// One node of a chain-mode verdict, as `verify-app` prints it.
+fn print_node_verdict(
+    n: &tapp_common::verify::NodeVerdict,
+    show_policy: bool,
+    mainnet: bool,
+) -> NodePrinted {
+    let yn = |b: bool| if b { "✓" } else { "✗" };
+    let reconciled = n.reconciled();
+    let mut out = NodePrinted {
+        ok: reconciled,
+        kms_unchecked: false,
+        identity_warned: false,
+    };
+    println!("\n  node {}", n.signer);
+    println!("    teeUrl     : {}", n.tee_url);
+    if let Some(r) = &n.relayed_by {
+        println!(
+            "    evidence   : the node did not answer here; relayed by {}",
+            r
+        );
+        println!("                 (transport only — everything below is checked here, and the");
+        println!("                 quote must echo the challenge sent for it)");
+    }
+    if !n.reachable {
+        println!("    ✗ unreachable / {}", n.note);
+        out.ok = false;
+        return out;
+    }
+    print_as_line(&n.tcb_status, n.advisories, n.replay_ok, "    ", 11);
+    print_platform(&n.platform(), "    ", 11);
+    if show_policy {
+        println!("    AS policy  : ear.status={}", n.ear_status);
+        if let Some(l) = boot_chain_line(n.boot_executables, true) {
+            println!("    {}", l);
+        }
+    }
+    print_boot_chain(&n.boot_chain, &n.boot_measurements, mainnet, "    ", 11);
+    let owner_str = match &n.owner_claim {
+        Some(Ok(_)) => "✓",
+        Some(Err(_)) => "✗",
+        None => "?",
+    };
+    println!(
+        "    reconcile  : signer{} compose{} volumes{} image{} owner{}",
+        yn(n.signer_ok),
+        yn(n.compose_ok),
+        yn(n.volumes_ok),
+        yn(n.image_ok),
+        owner_str
+    );
+    println!(
+        "    fresh      : {}",
+        match n.fresh {
+            Some(true) => "✓ the quote echoes the challenge sent for it",
+            Some(false) =>
+                "✗ the quote echoes a different challenge — not produced for this request",
+            None if n.relayed_by.is_some() =>
+                "✗ unproven (server predates challenges) — a relay could be replaying it",
+            None => "? unproven (server predates challenges)",
+        }
+    );
+    print_tls_binding(&n.tls_public_key, "    ", 11);
+    print_connection_binding(n.connection, "    ", 11);
+    let (warned, failed) = print_typed_identity(&n.identity, n.identity_unattested(), "    ", 11);
+    out.identity_warned |= warned;
+    out.ok &= !failed;
+    let (warned, failed) = print_kms_keys(
+        &n.kms_keys,
+        n.kms_keys_logged_only.len(),
+        n.kms_keys_unattested(),
+        n.kms_keys_unchecked,
+        n.kms_keys_unrecorded,
+        "    ",
+        11,
+    );
+    out.kms_unchecked |= warned;
+    out.ok &= !failed;
+    if let Some(Err(claimed)) = &n.owner_claim {
+        println!(
+            "    owner      : ✗ claim_config says {} but on-chain owner differs",
+            claimed
+        );
+        out.ok = false;
+    } else if let Some(Ok(claimed)) = &n.owner_claim {
+        println!("    owner      : ✓ {}", claimed);
+    } else {
+        println!("    owner      : ? no claim_config event in eventlog");
+    }
+    print_trust_anchors(n.trust_anchors.as_ref(), "    ", 11);
+    if n.trust_anchors
+        .as_ref()
+        .is_some_and(|a| a.resumed_differently)
+    {
+        out.ok = false;
+    }
+    if n.app_resumed_differently {
+        println!(
+            "    resumed    : ✗ a restarted tapp-server took over state for this app that is not \
+             what this boot last measured for it — its state file was written by something else"
+        );
+    }
+    if !n.note.is_empty() {
+        println!("    note       : {}", n.note);
+    }
+    println!(
+        "    => reconcile {} ; boot chain {} ; platform {}",
+        if reconciled { "PASS" } else { "FAIL" },
+        boot_chain_word(&n.boot_chain, mainnet),
+        platform_word(&n.platform())
+    );
+    out
 }
 
 /// What the AS is relied on for: the quote's signature chain (a token at all), platform
@@ -3686,6 +3937,7 @@ async fn get_evidence(
     let request = Request::new(GetEvidenceRequest {
         app_id,
         nonce: nonce.clone(),
+        tls_exporter: Vec::new(),
     });
 
     let response = client.get_evidence(request).await?;
@@ -3812,6 +4064,119 @@ async fn get_app_csr(
         None => println!("\n{}", result.csr_pem),
     }
     Ok(())
+}
+
+async fn set_app_cert(
+    server: &str,
+    app_id: String,
+    cert_path: String,
+    private_key: String,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pem = std::fs::read_to_string(&cert_path).map_err(|e| format!("{cert_path}: {e}"))?;
+    let cert = tapp_common::domain_cert::DomainCert::parse(&pem)
+        .map_err(|e| format!("{cert_path}: {e}"))?;
+    println!("Installing for {app_id}:");
+    print_domain_cert(&cert);
+
+    let mut client = create_client(server).await?;
+    let mut request = Request::new(SetAppCertRequest {
+        app_id: app_id.clone(),
+        cert_pem: pem,
+    });
+    add_signature_metadata(
+        &mut request,
+        &private_key,
+        "SetAppCert",
+        &about(
+            server,
+            &format!("app {app_id}, certificate for {}", cert.names.join(", ")),
+        ),
+    )?;
+    let result = client.set_app_cert(request).await?.into_inner();
+    if !result.success {
+        eprintln!("✗ {}", result.message);
+        std::process::exit(1);
+    }
+    println!("✓ {}", result.message);
+    Ok(())
+}
+
+async fn get_app_cert(
+    server: &str,
+    app_id: Option<String>,
+    from: Option<String>,
+    domain: Option<String>,
+    out: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cert = match (from, app_id) {
+        (Some(url), _) => {
+            let name = domain.ok_or("--from needs --domain")?;
+            let cert = tapp_common::domain_cert::presented(&url, &name).await?;
+            println!("Presented by {url} for {name}:");
+            cert
+        }
+        (None, Some(app_id)) => {
+            let mut client = create_client(server).await?;
+            let result = client
+                .get_app_cert(Request::new(GetAppCertRequest {
+                    app_id: app_id.clone(),
+                }))
+                .await?
+                .into_inner();
+            let Some(installed) = result.cert else {
+                println!("{}", result.message);
+                return Ok(());
+            };
+            println!(
+                "Installed for {app_id} at {}:",
+                unix_date(installed.installed_at)
+            );
+            tapp_common::domain_cert::DomainCert::parse(&installed.cert_pem)?
+        }
+        (None, None) => return Err("give --app-id, or --from with --domain".into()),
+    };
+    print_domain_cert(&cert);
+    if let Some(path) = out {
+        std::fs::write(&path, cert.to_pem())?;
+        println!("  Chain       → {path}");
+    }
+    Ok(())
+}
+
+/// What a domain certificate says, and whether a browser would take it.
+fn print_domain_cert(cert: &tapp_common::domain_cert::DomainCert) {
+    println!("  Names       : {}", cert.names.join(", "));
+    println!(
+        "  Valid       : {} .. {} (renew from {})",
+        unix_date(cert.not_before),
+        unix_date(cert.not_after),
+        unix_date(cert.renew_at())
+    );
+    println!("  Issuer      : {}", cert.issuer);
+    println!("  Key sha256  : 0x{}", cert.key_sha256);
+    println!("  Cert sha256 : {}", cert.sha256);
+    // A wildcard is not a name to ask for: check one name it covers instead.
+    let names: Vec<String> = cert
+        .names
+        .iter()
+        .map(|n| match n.strip_prefix("*.") {
+            Some(rest) => format!("tapp-probe.{rest}"),
+            None => n.clone(),
+        })
+        .collect();
+    let browsers = tapp_common::domain_cert::roots("")
+        .map_err(|e| e.to_string())
+        .and_then(|roots| cert.verify_now(&names, std::sync::Arc::new(roots)));
+    match browsers {
+        Ok(()) => println!("  Browsers    : ✓ trusted, for every name above"),
+        Err(e) => println!("  Browsers    : ⚠️ not trusted: {e}"),
+    }
+}
+
+fn unix_date(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| t.to_string())
 }
 
 async fn get_app_tls_cert(

@@ -270,7 +270,7 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 | `kms_keys` | Legacy address/public-key declarations. Read for compatibility; new generic KMS calls do not create these entries. |
 | `nonce` | Caller-supplied challenge, echoed back. A quote is self-authenticating but undated, so without a challenge a cached quote is indistinguishable from a fresh one. Pass `get-evidence --nonce <hex>` (≤64 bytes, must be random). |
 | `signer` | The Ethereum address derived inside the enclave — the identity `TappRegistry` records. Verifiers match it against the registered `signerAddress` to prove a signed message and the on-chain identity come from the same app on this TEE. |
-| `tls_exporter` | tapp-server ≥0.12.0, on the TLS listener only: the TLS 1.3 exporter (label `EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on. A caller that finds its own exporter here knows the TEE is the other end of *its* connection. See [Connection-bound evidence](#connection-bound-evidence). |
+| `tls_exporter` | tapp-server ≥0.12.0: the TLS 1.3 exporter (label `EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on — over the node's TLS listener, or through app-tls from an app's own endpoint. A caller that finds its own exporter here, for the app it asked about, knows the TEE is the other end of *its* connection. See [Connection-bound evidence](#connection-bound-evidence). |
 | `tls_public_key` | sha256 of the app's TLS SubjectPublicKeyInfo, when it has one. This is what lets a client tie the certificate it was handed during a TLS handshake to a TEE running this app. |
 
 `GetEvidence` with an `app_id` answers for an app that was started this boot (running, or stopped since) and for one that is **being started**. The last is for the KMS's attested admission: before it releases an encrypted app's volume key, the KMS has the verifier check this node's evidence for the app, and the start is waiting for that key. Such evidence proves the app's signer is held in this TEE, not that the app runs — there is no `start_app` event for it yet, and reconciliation (verify-app, the scan) reads that event. A second `start-app` of an app that is being started is refused.
@@ -300,25 +300,50 @@ evidence fetched over a connection, and send on that same connection:
 
 ```bash
 export TAPP_AS_ENDPOINT=https://tappscan.0g.ai:50004 TAPP_AS_PUBKEY=0x<AS pin, docs/TAPPSCAN.md>
-tapp-cli -s https://<node>:50052 --attest-connection -k 0x<owner-key> start-app …
+tapp-cli -s https://<node>:50052 --tls-pin 0x<node pin> --attest-connection -k 0x<owner-key> start-app …
 ```
 
-`--attest-connection` (tapp-cli ≥0.12.0) fetches the node's evidence over the connection the
-command then uses, checks the quote with the AS (which must be pinned), the boot chain
-against the published reference values, and the exporter, and refuses to send anything
-otherwise. The connection does not re-dial: if it breaks, the command fails rather than
-continue over a connection nothing attested. `verify-app` in direct mode against an
-`https://` server reports the same check as `connection : ✓`.
+`--attest-connection` (tapp-cli ≥0.12.0) needs `--tls-pin`, the node's pin (its evidence's
+`tls_public_key`): anyone can run a genuine tapp node, and the pin says which one is meant. It
+fetches the node's evidence over the connection the command then uses, checks the quote with
+the AS (which must be pinned, or on this machine) and the boot chain against the published reference values, checks
+that the evidence names this connection (the exporter) and attests the key it was made with, and
+refuses to send anything otherwise. Not with `--insecure`. The AS can be your own, on this
+machine (`TAPP_AS_ENDPOINT=127.0.0.1:50004`, no pin needed) — or elsewhere, reached through an
+SSH tunnel to this machine: unpinned and remote it is refused, your own included, since what is
+sent rides on its verdict. The connection does not re-dial: if
+it breaks, the command fails rather than continue over a connection nothing attested. Every
+connection a command opens is attested (`start-app` opens several), and all must reach the same
+node. `verify-app` in direct mode against an `https://` server reports the same check as
+`connection : ✓`.
 
-It covers what the node serves on its TLS listener. An app's own TLS (behind nginx, say)
-is not covered: nginx does not hand the exporter to the app. Nor does it help if quotes
-themselves can be forged.
+That covers what the node serves on its TLS listener. An app's own TLS is another connection,
+one tapp-server never sees, so for that put **app-tls** in front of the app
+([`docs/APP_TLS.md`](docs/APP_TLS.md), "Bound to the connection"). It terminates TLS 1.3 with
+the app's attested key, answers `/.well-known/tapp-evidence?nonce=…` with the app's evidence
+naming that very connection (it asks tapp-server for it over the Unix socket, the only place a
+caller may name a connection, and only for an app), and forwards everything else to the app.
+Check an app through it with
+
+```bash
+tapp-cli verify-app --app-id <app> --rpc-url <rpc> --contract 0x<registry> \
+  --endpoint https://<host>:<port> --as-pubkey 0x<AS pin, docs/TAPPSCAN.md>
+```
+
+which also reconciles whatever answers with the app's on-chain registration (signer, compose,
+volumes, images): its clients reach a registered node of that app, not merely some genuine tapp
+node. It says `ATTESTED` only with the AS pinned or on this machine (an SSH tunnel to it counts),
+since that is what you would send on. Two limits: a process on the same node that can
+open the tapp socket can forge the binding for any app (the socket already hands out every
+app's key), and none of this helps if quotes themselves can be forged.
 
 ### App TLS certificates
 
 `GetAppTlsCert` hands an application the two files a TLS server wants — `key_pem` and `cert_pem` (P-256) — plus a `csr_pem` for reissuing elsewhere and `public_key_sha256`. The certificate is self-signed unless `ca_url` is configured.
 
 `GetAppCsr` returns a signing request for a domain of your choosing, so a public CA can certify the same key. It is **public** — a signing request carries a public key, a name and a proof of possession, all of which the resulting certificate publishes anyway — so it needs neither the socket nor a key, and the app need not exist yet. The two certificates are not alternatives: one key can carry both, and then a browser checking the CA's name and a verifier checking the attested key both pass on the same endpoint.
+
+`app-tls serve` presents such a certificate for the app's own domain names itself, beside the self-signed one, and replaces it without a restart: it orders and renews it by ACME (TLS-ALPN-01 on its own port, `APP_TLS_ACME`), or takes one the owner installs with `tapp-cli set-app-cert` (`SetAppCert`, owner-signed and measured; `get-app-cert` shows it, or with `--from` the chain an endpoint presents). A `kms` app's ACME account is derived by the KMS, so a CAA record can name it. See [`docs/APP_TLS.md`](docs/APP_TLS.md), "The app's own domain names".
 
 **To actually serve HTTPS from an app, see [`docs/APP_TLS.md`](docs/APP_TLS.md)** — a copyable compose file that works with an unmodified `nginx` or `envoy`. A sidecar (the `tls-init` sidecar) fetches the certificate into a shared volume and exits, so the application reads two ordinary PEM files and never speaks gRPC.
 
@@ -1062,7 +1087,12 @@ settings it was taken under.
 
 The AS is trusted for the quote, so **pin it** (`--as-pubkey`, or `TAPP_AS_PUBKEY` once;
 the current value is in [`docs/TAPPSCAN.md`](docs/TAPPSCAN.md)). Unpinned, anyone on the
-path could forge every verdict: verify-app warns and never reports better than ⚠️. A
+path could forge every verdict: with the default AS verify-app warns and never reports better
+than ⚠️. To trust no one else's AS, run your own (0g-tapp-verifier `tdx-boot-chain/`) and name
+it with `--as-endpoint`. On this machine (`127.0.0.1:50004`) it needs no pin. Elsewhere and
+unpinned, verify-app shows its verdict with a reminder that this trusts the network path to it,
+but nothing is sent on it: `--attest-connection` refuses it and `--endpoint` does not say
+`ATTESTED`. Reach it through an SSH tunnel instead, and it is on this machine. A
 **dev** image's boot chain is reported ⚠️, not ✅ — dev builds can carry an SSH key into
 the TD — and on **mainnet** (chain 16661) it fails, as it does in the scan's verdict and so
 at the KMS. "✅" means the boot chain matches a published image's digests; firmware
@@ -1131,7 +1161,9 @@ unix_socket_path = "/run/tapp/tapp.sock"
 services:
   app:
     volumes:
-      - /run/tapp/tapp.sock:/run/tapp/tapp.sock
+      # The directory, read-only. tapp-server makes a new socket when it restarts; a socket
+      # file bind-mounted on its own would stay the old one until the container restarts.
+      - /run/tapp:/run/tapp:ro
 ```
 
 ```bash
