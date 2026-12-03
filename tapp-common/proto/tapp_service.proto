@@ -52,6 +52,18 @@ service TappService {
   // verifier matching the attested key both pass, reading different fields.
   rpc GetAppCsr(GetAppCsrRequest) returns (GetAppCsrResponse);
 
+  // Install a certificate a CA issued for the app's own domain names, for app-tls to
+  // present beside its self-signed one — a certificate obtained elsewhere: on another node
+  // of the app, by hand, from a CA app-tls does not speak to. Owner only, and measured: it
+  // changes what the app's clients are shown. tapp-server checks the certificate carries
+  // the app's attested TLS key; app-tls checks the rest (names, chain, dates) before it
+  // presents it, and takes it up without a restart. See docs/APP_TLS.md.
+  rpc SetAppCert(SetAppCertRequest) returns (SetAppCertResponse);
+
+  // The certificate last installed with SetAppCert for an app, if any. Public: a
+  // certificate is. app-tls asks for it over the socket.
+  rpc GetAppCert(GetAppCertRequest) returns (GetAppCertResponse);
+
   // Get application information
   rpc GetAppInfo(GetAppInfoRequest) returns (GetAppInfoResponse);
 
@@ -287,6 +299,14 @@ message GetEvidenceRequest {
   // report_data is sha512 of the `runtime_data` object returned alongside the quote;
   // see tapp_common::report_data.
   bytes nonce = 2;
+
+  // The TLS exporter (32 bytes) of a connection the caller terminated for this app, which
+  // the evidence then names as runtime_data.tls_exporter. For a TLS terminator in front of
+  // an app (app-tls) that serves evidence bound to its own client connections, which
+  // tapp-server never sees. Accepted only over the Unix socket and only with an app_id;
+  // refused anywhere else. Over the TLS listener the evidence always names the connection
+  // the request arrived on instead. See tapp_common::bound_tls.
+  bytes tls_exporter = 3;
 }
 
 message GetEvidenceResponse {
@@ -394,6 +414,47 @@ message GetAppCsrResponse {
   // local key is void the moment the node reboots, which matters before starting an ACME
   // order against a rate limit.
   string key_source = 5;
+}
+
+message SetAppCertRequest {
+  string app_id = 1;
+  // The chain, leaf first, PEM. At most 64 KiB.
+  string cert_pem = 2;
+}
+
+message SetAppCertResponse {
+  bool success = 1;
+  string message = 2;
+  AppCert cert = 3;
+}
+
+message GetAppCertRequest {
+  string app_id = 1;
+}
+
+message GetAppCertResponse {
+  bool success = 1;
+  string message = 2;
+  // Unset when none has been installed since tapp-server started.
+  AppCert cert = 3;
+}
+
+// A certificate installed for an app's own domain names.
+message AppCert {
+  // The chain, leaf first, PEM.
+  string cert_pem = 1;
+  // The leaf's DNS names.
+  repeated string names = 2;
+  // Unix seconds.
+  int64 not_before = 3;
+  int64 not_after = 4;
+  // sha256 of the leaf, hex: which certificate this is.
+  string sha256 = 5;
+  // sha256 of the leaf's SubjectPublicKeyInfo, hex: the app's attested TLS key.
+  string public_key_sha256 = 6;
+  string issuer = 7;
+  // When it was installed, unix seconds.
+  int64 installed_at = 8;
 }
 
 // Get App Secret Key Messages (local access only)

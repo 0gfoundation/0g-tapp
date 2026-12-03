@@ -32,9 +32,12 @@ pub use boot::BootService;
 pub use config::TappConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tapp_common::bound_tls::server::BoundConnectInfo;
+use tapp_common::bound_tls::{exporter_for_evidence, ExporterRefused, Transport};
 pub use tapp_common::error::{TappError, TappResult};
 pub use task_manager::TaskStatus;
 use tokio::sync::Mutex;
+use tonic::transport::server::UdsConnectInfo;
 use tonic::{Request, Response, Status};
 use tracing::{debug, error, info};
 
@@ -222,6 +225,10 @@ pub struct TappServiceImpl {
     /// Per-app TLS identity, derived on first use. Same lifetime as the app key cache:
     /// the key itself is deterministic, so a restart re-derives the identical one.
     pub tls_identities: Arc<Mutex<HashMap<String, Arc<tls_cert::TlsIdentity>>>>,
+    /// Certificates the owner installed for apps' own domain names (`SetAppCert`), which
+    /// app-tls takes up. In process memory only: app-tls keeps its own copy beside the app,
+    /// so a restarted tapp-server forgetting these takes nothing away that is in use.
+    pub app_certs: Arc<Mutex<HashMap<String, AppCert>>>,
     /// The KMS keys each app has taken through `GetSecretResource` this boot, which
     /// `GetEvidence` lists (`report_data::RuntimeData::kms_keys`). Read back from the event
     /// log at startup (`kms_keys_of_this_boot`), then filled only by GetSecretResource, by
@@ -847,6 +854,7 @@ impl TappServiceImpl {
 
         Ok(Self {
             tls_identities: Arc::new(Mutex::new(HashMap::new())),
+            app_certs: Arc::new(Mutex::new(HashMap::new())),
             kms_keys: Arc::new(Mutex::new(kms_keys)),
             key_metadata: Arc::new(Mutex::new(key_metadata)),
             app_signers: signer_cache::SignerCache::default(),
@@ -944,7 +952,24 @@ impl TappService for TappServiceImpl {
     ) -> Result<Response<GetEvidenceResponse>, Status> {
         info!("Calling GetEvidence");
         debug!("Request: {:?}", request);
+        // The connection the evidence names (RuntimeData::tls_exporter), decided by how the
+        // request arrived: the TLS listener's own, or one a TLS terminator in front of an app
+        // names over the socket. Decided first, so a refused request does no other work.
+        let transport = if request.extensions().get::<UdsConnectInfo>().is_some() {
+            Transport::Socket
+        } else if let Some(info) = request.extensions().get::<BoundConnectInfo>() {
+            Transport::Tls(info.exporter)
+        } else {
+            Transport::Plain
+        };
         let req = request.into_inner();
+        let tls_exporter = exporter_for_evidence(transport, &req.app_id, &req.tls_exporter)
+            .map_err(|refused| match refused {
+                ExporterRefused::NotOverSocket => Status::permission_denied(refused.to_string()),
+                ExporterRefused::NodeEvidence | ExporterRefused::Length(_) => {
+                    Status::invalid_argument(refused.to_string())
+                }
+            })?;
         // Use this app's node signer (TEE-derived address) in runtime data so the
         // attestation binds to the on-chain registered signer.
         let key_pair = self.app_key_service.get_app_key(&req.app_id).await?;
@@ -968,6 +993,7 @@ impl TappService for TappServiceImpl {
                 req,
                 &key_pair.eth_address,
                 tls_public_key,
+                tls_exporter,
                 kms_keys,
                 identities,
                 commitments,
@@ -1553,6 +1579,115 @@ impl TappService for TappServiceImpl {
             csr_pem: csr,
             public_key_sha256: format!("0x{}", identity.public_key_sha256),
             key_source: identity.key_source.to_string(),
+        }))
+    }
+
+    async fn set_app_cert(
+        &self,
+        request: Request<SetAppCertRequest>,
+    ) -> Result<Response<SetAppCertResponse>, Status> {
+        let req = request.into_inner();
+        info!(app_id = %req.app_id, "Calling SetAppCert");
+        if req.app_id.is_empty() {
+            return Err(Status::invalid_argument("app_id cannot be empty"));
+        }
+        let cert = tapp_common::domain_cert::DomainCert::parse(&req.cert_pem)
+            .map_err(Status::invalid_argument)?;
+        let now = utils::current_timestamp();
+        if cert.not_after <= now {
+            return Err(Status::invalid_argument(format!(
+                "the certificate expired at {} (unix)",
+                cert.not_after
+            )));
+        }
+        if self.boot_service.get_app_info(&req.app_id).await?.is_none() {
+            return Err(Status::not_found(format!("App {} not found", req.app_id)));
+        }
+        // The one thing checked here, because only here is it known: the certificate must
+        // carry the key the app's evidence attests. Names, chain and dates are app-tls's to
+        // check, against the names it serves and the roots it trusts.
+        let identity = self.tls_identity(&req.app_id).await?;
+        if !cert.is_for_key(&identity.public_key_sha256) {
+            return Err(Status::invalid_argument(format!(
+                "the certificate carries key 0x{}, not this app's TLS key 0x{}: have it issued \
+                 from `get-app-csr`",
+                cert.key_sha256, identity.public_key_sha256
+            )));
+        }
+        let installed = AppCert {
+            cert_pem: cert.to_pem(),
+            names: cert.names.clone(),
+            not_before: cert.not_before,
+            not_after: cert.not_after,
+            sha256: cert.sha256.clone(),
+            public_key_sha256: identity.public_key_sha256.clone(),
+            issuer: cert.issuer.clone(),
+            installed_at: now,
+        };
+        let measurement_data = serde_json::json!({
+            "operation": measurement_service::OPERATION_NAME_SET_APP_CERT,
+            "app_id": req.app_id,
+            "sha256": cert.sha256,
+            "names": cert.names,
+            "not_after": cert.not_after,
+            "issuer": cert.issuer,
+            "timestamp": now,
+        })
+        .to_string();
+        // Measured first, installed second: no certificate reaches app-tls from here without
+        // the event log saying so. Under the lock across both, so that two installs at once
+        // cannot leave the last event naming another certificate than the one installed.
+        let mut app_certs = self.app_certs.lock().await;
+        self.measurement_service
+            .extend_measurement(
+                measurement_service::OPERATION_NAME_SET_APP_CERT,
+                &measurement_data,
+            )
+            .await
+            .map_err(|e| {
+                Status::internal(format!(
+                    "Failed to extend measurement for the certificate, nothing installed: {}",
+                    e
+                ))
+            })?;
+        app_certs.insert(req.app_id.clone(), installed.clone());
+        drop(app_certs);
+        info!(
+            app_id = %req.app_id,
+            sha256 = %cert.sha256,
+            names = ?cert.names,
+            not_after = cert.not_after,
+            event = "APP_CERT_INSTALLED",
+            "Certificate installed for the app's domain names"
+        );
+        Ok(Response::new(SetAppCertResponse {
+            success: true,
+            message: format!(
+                "certificate for {} installed for {}; app-tls presents it within a minute if it \
+                 is valid for the names it serves and chains to a root it trusts (its log says \
+                 if not)",
+                cert.names.join(", "),
+                req.app_id
+            ),
+            cert: Some(installed),
+        }))
+    }
+
+    async fn get_app_cert(
+        &self,
+        request: Request<GetAppCertRequest>,
+    ) -> Result<Response<GetAppCertResponse>, Status> {
+        let req = request.into_inner();
+        // debug: app-tls asks every minute.
+        debug!(app_id = %req.app_id, "Calling GetAppCert");
+        let cert = self.app_certs.lock().await.get(&req.app_id).cloned();
+        Ok(Response::new(GetAppCertResponse {
+            success: true,
+            message: match &cert {
+                Some(_) => format!("certificate installed for {}", req.app_id),
+                None => format!("no certificate installed for {}", req.app_id),
+            },
+            cert,
         }))
     }
 

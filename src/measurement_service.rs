@@ -32,6 +32,9 @@ pub const OPERATION_NAME_CLAIM_RESUMED: &str = "claim_resumed";
 /// up as an app that differs from its last start_app / start_service / stop_app.
 pub const OPERATION_NAME_APPS_RESUMED: &str = "apps_resumed";
 pub const OPERATION_NAME_GET_SECRET_RESOURCE: &str = "get_secret_resource";
+/// A certificate installed for an app's own domain names (`SetAppCert`). Names which one
+/// (the leaf's sha256), so the event log says what the app was given to show its clients.
+pub const OPERATION_NAME_SET_APP_CERT: &str = "set_app_cert";
 
 pub struct MeasurementService {
     aa: Arc<Mutex<AttestationAgent>>,

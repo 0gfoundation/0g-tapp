@@ -809,6 +809,7 @@ enable_eventlog = true
         request: GetEvidenceRequest,
         signer_eth_address: &[u8],
         tls_public_key: Option<String>,
+        tls_exporter: Option<tapp_common::bound_tls::Exporter>,
         kms_keys: Vec<crate::report_data::KmsKey>,
         identities: Vec<crate::identity::KeyIdentity>,
         key_commitments: Vec<crate::identity::KeyCommitment>,
@@ -858,6 +859,7 @@ enable_eventlog = true
         runtime_data.identities = identities;
         runtime_data.key_commitments = key_commitments;
         runtime_data.tls_public_key = tls_public_key.unwrap_or_default();
+        runtime_data.tls_exporter = tls_exporter.map(|e| e.to_hex()).unwrap_or_default();
         runtime_data.kms_keys = kms_keys;
         let (runtime_data_bytes, report_data) = runtime_data.seal()?;
 
@@ -865,6 +867,7 @@ enable_eventlog = true
             app_id = %app_id,
             signer = %runtime_data.signer,
             nonce_len = request.nonce.len(),
+            connection_bound = !runtime_data.tls_exporter.is_empty(),
             kms_keys = runtime_data.kms_keys.len(),
             report_data = %hex::encode(&report_data),
             "Generating evidence"

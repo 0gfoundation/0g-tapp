@@ -2,7 +2,7 @@
 
 ## Overview
 
-This workspace produces two binaries — **tapp-server** and **tapp-cli** — plus an internal library **tapp-common**. Alongside them live the on-chain **TappRegistry** contract and the **CVM image** (the confidential VM the server runs inside), both also versioned. **Compatibility between artifacts is resolved at runtime rather than by matching version numbers** — see [Compatibility](#compatibility) below.
+This workspace produces three binaries — **tapp-server**, **tapp-cli** and **app-tls** (the TLS sidecar an app runs in its compose, see [APP_TLS.md](APP_TLS.md)) — plus an internal library **tapp-common**. Alongside them live the on-chain **TappRegistry** contract and the **CVM image** (the confidential VM the server runs inside), both also versioned. **Compatibility between artifacts is resolved at runtime rather than by matching version numbers** — see [Compatibility](#compatibility) below.
 
 ## Version Sources
 
@@ -10,6 +10,7 @@ This workspace produces two binaries — **tapp-server** and **tapp-cli** — pl
 |---|---|---|
 | tapp-server | Root `Cargo.toml` → `[package] version` | `tapp-server --version` |
 | tapp-cli | `tapp-cli/Cargo.toml` → `[package] version` | `tapp-cli --version` |
+| app-tls | `app-tls/Cargo.toml` → `[package] version` | `app-tls --version`; the `app-tls` image ([`docker/app-tls`](../docker/app-tls/Dockerfile)) |
 | tapp-common | `tapp-common/Cargo.toml` → `[package] version` | (internal, no standalone release) |
 | TappRegistry (contract) | Implementation version (on-chain `version()` view — see [Contract](#contract-tappregistry)) | `version()` call against the proxy |
 | CVM image | `build-cvm` workflow inputs `version` + `image_rev` — see [CVM image](#cvm-image) | published image name, e.g. `og-tdx-dev-grub-v0-3-0-r2` |
@@ -19,6 +20,9 @@ This workspace produces two binaries — **tapp-server** and **tapp-cli** — pl
 ```bash
 # Build tapp-cli only (works on macOS, no TEE deps)
 cargo build --release -p tapp-cli
+
+# Build app-tls only (works on macOS; the image wants a Linux build)
+cargo build --release -p app-tls
 
 # Build tapp-server only (requires Linux + TEE dependencies)
 cargo build --release -p tapp-server
@@ -97,6 +101,14 @@ entries use those versions. This release-batch choice supersedes the provisional
 0.12.x/0.13.x feature thresholds in the development documentation; it does not alter
 runtime compatibility checks. The existing `v0.11.0` release and `v0.12.0-rc.1` tag,
 artifacts and boot reference values remain unchanged.
+
+### v0.12.0 is not the final of v0.12.0-rc.1
+
+`v0.12.0-rc.1` was a trial of the batch that shipped as v0.11.1, so everything it had is in
+v0.11.1 and in every later release. `v0.12.0` (connection-bound evidence, app-tls) is the
+release after v0.11.1, not that candidate finalised. An rc.1 binary reports tapp-server 0.12.0
+and tapp-cli 0.13.0 but has no connection binding: tell it apart by the missing
+`runtime_data.tls_exporter` in its evidence, not by its version.
 
 ### tapp-common (rare)
 

@@ -127,16 +127,17 @@ where
             }
 
             // Socket-only methods: no signature, but the request must have arrived on the
-            // Unix socket. tonic records connect-info per listener, and a TCP connection
-            // always carries a peer address while a Unix one never does — so this is the
-            // transport itself answering, not a judgement about the address.
+            // Unix socket. tonic records connect-info per listener, and only the Unix one
+            // records UdsConnectInfo — so this is the transport itself answering, not a
+            // judgement about an address. Asked as "is it the socket?", never as "is it not
+            // TCP?": the TLS listener records its own connect-info and no TcpConnectInfo, and
+            // any listener added later is refused until it is deliberately admitted here.
             if method_permission == MethodPermission::LocalOnly {
-                let over_tcp = req
+                let over_socket = req
                     .extensions()
-                    .get::<tonic::transport::server::TcpConnectInfo>()
-                    .and_then(|i| i.remote_addr())
+                    .get::<tonic::transport::server::UdsConnectInfo>()
                     .is_some();
-                if over_tcp {
+                if !over_socket {
                     warn!(
                         method = %method_name,
                         event = "AUTH_NOT_LOCAL",
@@ -373,7 +374,9 @@ fn classify(method_name: &str) -> Option<MethodPermission> {
         // request publishes a public key and a name, which the certificate it becomes
         // would publish anyway. It is the private key that makes the other one local.
         "GetEvidence" | "GetAppKey" | "GetAppInfo" | "ListApps" | "GetTaskStatus"
-        | "GetServiceStatus" | "GetTappInfo" | "GetAppCsr" => MethodPermission::Public,
+        | "GetServiceStatus" | "GetTappInfo" | "GetAppCsr"
+        // A certificate is public by definition; app-tls asks for it over the socket.
+        | "GetAppCert" => MethodPermission::Public,
 
         // Key material and app-facing infrastructure lookups. Socket only.
         "GetAppSecretKey" | "GetAppSigner" | "GetSecretResource" | "GetAppTlsCert" | "ResolveAppIdentity" => {
@@ -392,6 +395,10 @@ fn classify(method_name: &str) -> Option<MethodPermission> {
         // which KMS key it will accept. Owner authority is the right level — the owner
         // can already start arbitrary apps — but it must not be reachable unsigned.
         | "UpdateTrustAnchors"
+        // Changes what the app's clients are shown: a deployment act, like StartApp. The
+        // certificate must carry the app's attested key, so the worst a wrong one does is
+        // fail browsers' name checks — but that is still the owner's call to make.
+        | "SetAppCert"
         | "AddToWhitelist"
         | "RemoveFromWhitelist"
         | "ListWhitelist"
@@ -738,6 +745,51 @@ mod signed_body_tests {
             "the buffered body must be handed on byte for byte"
         );
         assert_eq!(signer.as_deref(), Some(address_of(&KEY).as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_socket_only_method_is_refused_unless_it_came_over_the_socket() {
+        // Not "refused when it came over TCP": the TLS listener records no TcpConnectInfo,
+        // so a request from there must be refused for lacking the socket's connect-info.
+        let (mut svc, seen) = middleware();
+        let bare = request("GetAppSecretKey", frame(&[]), "", 0, None);
+        let resp = svc.call(bare).await.unwrap();
+        assert_eq!(
+            grpc_status(&resp),
+            Some(tonic::Code::PermissionDenied as i32)
+        );
+        assert!(
+            seen.lock().unwrap().is_none(),
+            "the service must not be reached"
+        );
+
+        let mut over_tls = request("GetAppSecretKey", frame(&[]), "", 0, None);
+        over_tls
+            .extensions_mut()
+            .insert(tapp_common::bound_tls::server::BoundConnectInfo {
+                local_addr: None,
+                remote_addr: None,
+                exporter: tapp_common::bound_tls::Exporter([0u8; 32]),
+            });
+        let resp = svc.call(over_tls).await.unwrap();
+        assert_eq!(
+            grpc_status(&resp),
+            Some(tonic::Code::PermissionDenied as i32)
+        );
+
+        let mut over_socket = request("GetAppSecretKey", frame(&[]), "", 0, None);
+        over_socket
+            .extensions_mut()
+            .insert(tonic::transport::server::UdsConnectInfo {
+                peer_addr: None,
+                peer_cred: None,
+            });
+        let resp = svc.call(over_socket).await.unwrap();
+        assert_eq!(
+            grpc_status(&resp),
+            None,
+            "over the socket it must reach the service"
+        );
     }
 
     #[tokio::test]

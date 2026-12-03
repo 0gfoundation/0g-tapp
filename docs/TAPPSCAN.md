@@ -70,8 +70,11 @@ fails as an h2 protocol error, so always give the scheme.
 > nginx fix is rolled out to both; the explorer and the anchors on 443 are not
 > affected. Until it re-opens, run a CoCo-AS of your own (the self-hosted stack in
 > [TDX_BOOT_CHAIN_VERIFICATION.md](TDX_BOOT_CHAIN_VERIFICATION.md) §5) and pass
-> `--as-endpoint 127.0.0.1:50004`; `verify-app` then warns that the AS is not
-> authenticated, which for one on your own machine is expected.
+> `--as-endpoint 127.0.0.1:50004`. An AS on a loopback address is your own, so it needs
+> no pin: `verify-app` and `--attest-connection` (tapp-cli ≥ 0.12.0) take it as
+> authenticated. On another machine of yours, reach it through an SSH tunnel: unpinned
+> and remote, `verify-app` shows its verdict with a reminder, but `--attest-connection`
+> refuses it.
 
 ## Which one to use for what
 

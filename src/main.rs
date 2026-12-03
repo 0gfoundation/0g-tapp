@@ -216,15 +216,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("cannot bind tls listener {tls_addr}: {e}"))?;
         // Derived from the common signer, not random: GetEvidence (no app_id)
         // attests this key's hash, so clients can bootstrap a pin from evidence.
-        let identity =
-            tonic::transport::Identity::from_pem(&node_tls.cert_pem, &node_tls.key_pem);
+        // The handshake is ours, not tonic's (tapp_common::bound_tls::server): TLS 1.3 only,
+        // and each connection's exporter goes to GetEvidence, which binds the evidence to it.
+        // gRPC is HTTP/2; tonic offers h2 itself when it owns the TLS, here we do.
+        let tls_config = std::sync::Arc::new(tapp_common::bound_tls::server::server_config(
+            &node_tls.cert_pem,
+            &node_tls.key_pem,
+            &[b"h2"],
+        )?);
         let tls_server = Server::builder()
-            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
-            .map_err(|e| format!("tls config: {e}"))?
             .layer(layer.clone())
             .add_service(grpc.clone())
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(tls_listener));
-        info!("🔐 TAPP gRPC TLS listener on {} (self-signed, per-boot)", tls_addr);
+            .serve_with_incoming(tapp_common::bound_tls::server::incoming(
+                tls_listener,
+                tls_config,
+            ));
+        info!(
+            "🔐 TAPP gRPC TLS listener on {} (self-signed, per-boot, TLS 1.3)",
+            tls_addr
+        );
         tokio::spawn(async move {
             if let Err(e) = tls_server.await {
                 error!("Server error (tls): {}", e);
