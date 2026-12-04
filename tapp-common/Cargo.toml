@@ -49,11 +49,14 @@ http-body-util = "0.1"
 bytes = "1"
 tokio-stream = "0.1"
 sha3 = "0.10"
-# app_key::tree derives every node key from one root.
+# app_key::tree derives every node key from one root; hybrid_kem combines its two shared
+# secrets and seals with AES-256-GCM.
 hkdf = "0.12"
 zeroize = "1"
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+aes-gcm = "0.10"
 hex = "0.4"
-k256 = { version = "0.13", features = ["ecdsa", "std"] }
+k256 = { version = "0.13", features = ["ecdsa", "ecdh", "std"] }
 # Challenges for evidence freshness — must be random, never a counter or a clock.
 rand = "0.8.5"
 # Evidence relayed by a scan, for nodes whose port is closed to the caller.

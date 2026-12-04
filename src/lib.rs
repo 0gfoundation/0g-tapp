@@ -188,11 +188,12 @@ const KMS_APP_ID: &str = "0g-kms";
 /// invent one, and refusing to start would strand every existing node.
 fn kms_client_with_anchor(
     node_urls: Vec<String>,
-    retry: &config::RetryConfig,
+    config: &TappConfig,
     scan_url: &str,
     scan_pubkey: &str,
 ) -> kms_client::KmsClient {
-    let c = kms_client::KmsClient::new(node_urls, retry);
+    let require_hybrid = config.kbs.as_ref().is_some_and(|k| k.require_hybrid);
+    let c = kms_client::KmsClient::new(node_urls, &kbs_retry(config)).requiring_hybrid(require_hybrid);
     if scan_url.is_empty() || scan_pubkey.is_empty() {
         tracing::warn!(
             event = "KMS_UNVERIFIED",
@@ -361,18 +362,70 @@ async fn kms_derive_with(
         .map_err(|e| Status::internal(format!("Failed to sign KMS request: {}", e)))?;
     let signature_hex = hex::encode(&signature);
 
-    // Call KMS cluster → get ECIES-encrypted app key. `material` is opaque
-    // derivation material forwarded verbatim (empty = omitted, derives
+    // Offer an ML-KEM key, fresh for this request, so a KMS that speaks hybrid answers in
+    // secp256k1 + ML-KEM-768: recorded today, the answer stays shut even once a quantum
+    // computer recovers the app signer from its public key. Signed with the request key, so
+    // the KMS knows the key is ours and not one swapped in on the way.
+    let kem = tapp_common::hybrid_kem::KemKeyPair::generate();
+    let kem_public_hex = hex::encode(kem.public_key());
+    let kem_signature = app_key::sign_message_eip191(
+        &private_key,
+        kms_client::kem_offer_message(timestamp, kem.public_key()).as_bytes(),
+    )
+    .map_err(|e| Status::internal(format!("Failed to sign KMS request: {}", e)))?;
+    let kem_signature_hex = hex::encode(&kem_signature);
+
+    // `material` is opaque derivation material forwarded verbatim (empty = omitted, derives
     // purely from the app_id namespace as before) — see issue #33.
     let (encrypted, answer) = kms
-        .get_encrypted_secret(app_id, timestamp, &pubkey_hex, &signature_hex, material)
+        .get_encrypted_secret(
+            app_id,
+            timestamp,
+            &pubkey_hex,
+            &signature_hex,
+            material,
+            kms_client::KemOffer {
+                public_key_hex: &kem_public_hex,
+                signature_hex: &kem_signature_hex,
+            },
+        )
         .await
         .map_err(|e| Status::unavailable(format!("KMS request failed: {}", e)))?;
 
-    // Decrypt with our private key
-    let secret = ecies::decrypt(&private_key, &encrypted)
-        .map_err(|e| Status::internal(format!("Failed to decrypt KMS secret: {}", e)))?;
+    let secret = open_kms_answer(&private_key, &kem, &encrypted, kms.require_hybrid())?;
     Ok((secret, answer))
+}
+
+/// Decrypt what the KMS sent: hybrid from a KMS that speaks it, ECIES from one that predates
+/// it — unless `[kbs] require_hybrid`, so a downgrade cannot pass without notice.
+fn open_kms_answer(
+    private_key: &[u8],
+    kem: &tapp_common::hybrid_kem::KemKeyPair,
+    encrypted: &[u8],
+    require_hybrid: bool,
+) -> Result<Vec<u8>, Status> {
+    if tapp_common::hybrid_kem::is_hybrid(encrypted) {
+        return tapp_common::hybrid_kem::open(
+            private_key,
+            kem,
+            tapp_common::hybrid_kem::CONTEXT_KMS_APP_KEY,
+            encrypted,
+        )
+            .map_err(|e| Status::internal(format!("Failed to decrypt KMS secret: {}", e)));
+    }
+    if require_hybrid {
+        return Err(Status::failed_precondition(
+            "the KMS answered in ECIES alone, and [kbs] require_hybrid refuses that: upgrade \
+             the KMS cluster, or turn the setting off",
+        ));
+    }
+    tracing::warn!(
+        event = "KMS_ANSWER_ECIES",
+        "the KMS answered in ECIES alone, not hybrid: a quantum adversary who recorded the \
+         answer could open it. Upgrade the KMS cluster, then set [kbs] require_hybrid."
+    );
+    ecies::decrypt(private_key, encrypted)
+        .map_err(|e| Status::internal(format!("Failed to decrypt KMS secret: {}", e)))
 }
 
 /// Append a SHA-384 measured KMS acquisition, then publish only its public metadata.
@@ -722,10 +775,10 @@ impl TappServiceImpl {
                 nodes = kbs.node_urls.len(),
                 "Initializing KMS client from KBS config"
             );
-            Arc::new(kms_client::KmsClient::new(
-                kbs.node_urls.clone(),
-                &kbs.retry,
-            ))
+            Arc::new(
+                kms_client::KmsClient::new(kbs.node_urls.clone(), &kbs.retry)
+                    .requiring_hybrid(kbs.require_hybrid),
+            )
         })));
 
         // Initialize runtime config from static config (pre-baked values visible immediately)
@@ -762,7 +815,7 @@ impl TappServiceImpl {
                 if !claimed.kbs_node_urls.is_empty() {
                     *kms_client.write().await = Some(Arc::new(kms_client_with_anchor(
                         claimed.kbs_node_urls.clone(),
-                        &kbs_retry(&config),
+                        &config,
                         &claimed.scan_url,
                         &claimed.scan_public_key,
                     )));
@@ -2274,7 +2327,7 @@ impl TappService for TappServiceImpl {
             );
             *self.kms_client.write().await = Some(Arc::new(kms_client_with_anchor(
                 effective_kbs.clone(),
-                &kbs_retry(&self.config),
+                &self.config,
                 &scan_url,
                 &scan_public_key,
             )));
@@ -2400,7 +2453,7 @@ impl TappService for TappServiceImpl {
             );
             *self.kms_client.write().await = Some(Arc::new(kms_client_with_anchor(
                 resulting.kbs_node_urls.clone(),
-                &kbs_retry(&self.config),
+                &self.config,
                 &resulting.scan_url,
                 &resulting.scan_public_key,
             )));

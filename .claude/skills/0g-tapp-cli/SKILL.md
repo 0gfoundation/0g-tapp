@@ -1,7 +1,7 @@
 ---
 name: 0g-tapp-cli
 description: Use this skill when the user wants to deploy, manage, or troubleshoot applications on a 0G Tapp (Trusted Application Platform) server using tapp-cli. Covers start/stop apps, on-chain registration, registry login, check task status, view logs, and manage docker compose deployments across multiple remote TEE servers.
-version: 1.29.0
+version: 1.30.0
 author: 0G Labs
 tags: [0g, tapp, tee, docker, deployment, cli, onchain]
 ---
@@ -105,6 +105,7 @@ tapp-cli -s <server> -k 0x<key> docker-logout                    # logout from D
 - **`--contract`+`--rpc-url` = the registry**: reconciles runtime events vs the chain → `reconcile : signer✓ compose✓ volumes✓ image✓ owner✓`, and requires the tapp events to replay. The **owner** check (v0.3.0+) compares the `claim_config` event's owner against the on-chain app owner (`✗` = hijacked/mismatched → Result ❌; `?` = no claim_config event, pre-0.3 image). No `--contract` → owner/compose/images printed as attested.
 - **Closed node ports** (#141): a node that does not answer on its teeUrl is fetched through its registry's scan relay automatically (`evidence : … relayed by …`; hidden `--relay <url>` overrides). tapp-cli ≥0.11.2 relays through the current scans by default; ≤0.11.1 relays through scan URLs that are no longer current, so there pass `--relay <this network's scan URL>` (chain mode): mainnet `https://tappscan.0g.ai`, testnet `https://tappscan-testnet.34-122-75-6.sslip.io`. Transport only — each quote must echo our random challenge (`fresh : ✓`), else FAIL; a quote echoing a different challenge fails either way.
 - **`kms : <urls>`** (v0.6.0+) lists the KMS cluster the node draws key material from, one per line, with a warning on any plaintext `http://` entry (those nodes' identity cannot be checked). `none configured` means exactly that — not that it was checked.
+- **Post-quantum transport** (server ≥0.12.0 + a matching 0g-kms): KMS answers come hybrid-encrypted (secp256k1 + ML-KEM-768). A `KMS_ANSWER_ECIES` warning in the server log means a KMS node still answers in ECIES alone; once every node in `--kbs-urls` is upgraded, `[kbs] require_hybrid = true` in config.toml refuses that. Details in `docs/KMS.md` (Post-quantum transport).
 - The deployed clusters per network (mainnet/testnet endpoints for `--kbs-urls`, group pubkeys — **same app_id `0g-kms`, two different masters**), the derivation namespaces, and the authorization model are in `docs/KMS.md`. Pointing a consumer at the wrong network's cluster silently derives every key from the wrong master.
 - **`tls key : <sha256>  (sha256 of the public key, attested)`** (v0.4.0+) appears in both modes when the app has a TLS key, followed by the `openssl s_client | … | openssl dgst -sha256` one-liner for comparing it against a live endpoint. Line absent = no TLS key derived, which is normal, not a failure.
 - **Typed identities and commitments** (tapp-server ≥0.11.1, tapp-cli ≥0.11.1): `runtime_data.identities` records explicit node/app/TLS algorithms and provenance; `key_commitments` records generic KMS commitments. A malformed typed declaration is rejected for identity use without changing legacy node parsing. See `docs/APP_IDENTITY.md` for the fixed commitment and proof extension boundary.
