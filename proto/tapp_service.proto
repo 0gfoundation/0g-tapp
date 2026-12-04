@@ -473,6 +473,14 @@ message GetAppSecretKeyResponse {
   bytes public_key = 4;         // Public key bytes (for verification)
   bytes eth_address = 5;        // Ethereum address (if applicable)
   reserved 6;
+
+  // This app's root secret for this boot, 32 bytes: for the app to derive keys of its own
+  // from — a sealing key, a post-quantum KEM key. Symmetric, and derived beside the app's
+  // signer rather than from it, so nothing public leads back to it: anything derived from
+  // private_key falls to whoever recovers private_key from public_key (a quantum computer
+  // can), this does not. Rotates with the signer, on a tapp-server restart. Empty for the
+  // empty app_id, and from tapp-server < 0.12.0.
+  bytes root_secret = 7;
   reserved "x25519_public_key";
 }
 

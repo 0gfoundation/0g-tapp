@@ -13,8 +13,10 @@ The removed `key_type` and `x25519` protobuf numbers are reserved, not reused.
 Use the dedicated `GetAppSigner(app_id)` for the stable application signing key:
 it consumes `70726f7669646572` (hex `provider`) and uses its raw secret as a
 secp256k1 scalar, preserving existing sandbox provider addresses. Application TLS
-uses `746c73` (hex `tls`) as a raw P-256 scalar. Local TLS derivation remains
-`SHA256("tapp-tls-v1" || node_private_key)`.
+uses `746c73` (hex `tls`) as a raw P-256 scalar. A `local` TLS key comes from the
+node's key tree — HKDF-SHA256 of a per-process root under `tapp/key-tree/v1/app-tls` and
+the app_id (`tapp-common/src/app_key/tree.rs`) — beside the signer rather than from it
+(tapp-server ≥0.12.0; before, `SHA256("tapp-tls-v1" || node_private_key)`).
 
 ## Frozen commitment relation
 

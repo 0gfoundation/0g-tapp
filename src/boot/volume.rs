@@ -325,19 +325,6 @@ async fn ensure_luks(app_id: &str, img: &PathBuf, mapper: &str, key: &[u8]) -> T
     Ok(())
 }
 
-/// The LUKS passphrase for an app's scratch volume, derived from the app's
-/// signer. Domain-separated and one-way, same reasoning as
-/// `tls_cert::derive_from_signer`. The signer re-derives on restart, which IS
-/// the scratch lifetime: a new signer cannot open the old volume, and
-/// `ensure_scratch` then wipes and recreates it. No state is stored anywhere.
-pub fn scratch_key_from_signer(signer_private_key: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut h = Sha256::new();
-    h.update(b"tapp-scratch-v1");
-    h.update(signer_private_key);
-    h.finalize().to_vec()
-}
-
 /// Open (creating if necessary) the app's scratch volume: LUKS on the data disk, keyed
 /// per boot. A volume this key cannot open is the expected corpse of a previous
 /// boot and is wiped and recreated — but ONLY on a proven key mismatch. Every
@@ -590,15 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn scratch_key_is_domain_separated_from_the_signer_and_tls() {
-        let signer = b"a fixed 32-byte test key .......";
-        let scratch = scratch_key_from_signer(signer);
-        assert_eq!(scratch.len(), 32);
-        assert_ne!(scratch.as_slice(), signer.as_slice());
-        assert_ne!(scratch, crate::tls_cert::derive_from_signer(signer));
-    }
-
-    #[test]
     fn fde_material_is_valid_hex_and_spells_fde() {
         // KMS rejects non-hex material outright, and the namespace must never
         // collide with the other two in use ("" and hex("tls")).
@@ -677,7 +655,7 @@ mod tests {
     #[ignore]
     async fn ensure_scratch_wipes_when_the_key_changed() {
         let app_id = "scratch-e2e-test";
-        let boot1_key = scratch_key_from_signer(b"signer of the first boot .......");
+        let boot1_key = b"scratch key of the first boot ..".to_vec();
         let data_dir =
             crate::boot::manager::DockerComposeManager::get_app_dir(app_id).join("data");
         let probe = data_dir.join("probe.txt");
@@ -689,7 +667,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&probe).unwrap(), "scratch data");
 
         // "Reboot": unmount, close the mapping, detach the loop device. The next
-        // boot derives a different signer, hence a different key.
+        // boot has a different key tree, hence a different key.
         let mp = data_dir.to_string_lossy().to_string();
         run("umount", &[&mp], None).await.expect("umount");
         run("cryptsetup", &["close", &scratch_mapper_name(app_id)], None)
@@ -703,7 +681,7 @@ mod tests {
             }
         }
 
-        let boot2_key = scratch_key_from_signer(b"signer of the second boot ......");
+        let boot2_key = b"scratch key of the second boot .".to_vec();
         ensure_scratch(app_id, &boot2_key)
             .await
             .expect("new key must wipe and recreate, not fail");
