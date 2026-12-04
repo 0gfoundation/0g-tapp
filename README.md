@@ -189,7 +189,7 @@ services: ...
 | `encrypted` (default) | data disk, LUKS, KMS key | TEE only | **still there** |
 | `plain` | data disk, plaintext | whoever holds the disk | still there |
 | `ram` | RAM rootfs | TEE only | gone |
-| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (key dies with the signer; volume is wiped and recreated) |
+| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (key dies with the tapp-server process, as the signer does; volume is wiped and recreated) |
 
 `plain` is for data that protects itself — the KMS's own TEE-sealed share is
 the canonical case (and what breaks the KMS↔FDE bootstrap circle: a KMS node
@@ -1203,7 +1203,7 @@ Absent/empty `material` derives purely from the `app_id` namespace — byte-iden
 
 ### A stable identity from the KMS
 
-The app's signer — the key `GetAppSecretKey` returns and the address registered on chain — is made inside the TEE and changes whenever tapp-server restarts or the VM reboots. That is right for the node's identity, but not for an app whose address is known outside: an address on a contract's allowlist, an oracle's signer, anything a counterparty has pinned. Such an app signs with a KMS key instead. `GetSecretResource` returns the same 32-byte secret for the same `app_id` and `material` on every node of the app, every time.
+The app's signer — the key `GetAppSecretKey` returns and the address registered on chain — is made inside the TEE and changes whenever tapp-server restarts or the VM reboots. (From ≥0.12.0 `GetAppSecretKey` also returns `root_secret`: 32 bytes per app, symmetric, with the same lifetime, for an app to derive keys of its own from — a sealing key, an ML-KEM key. The signer is itself derived from it, one-way, so a quantum adversary who recovers the signer's private key from its public one learns nothing about `root_secret` or what the app derived from it; see [docs/KMS.md](docs/KMS.md#post-quantum-transport).) That is right for the node's identity, but not for an app whose address is known outside: an address on a contract's allowlist, an oracle's signer, anything a counterparty has pinned. Such an app signs with a KMS key instead. `GetSecretResource` returns the same 32-byte secret for the same `app_id` and `material` on every node of the app, every time.
 
 With tapp-server ≥0.11.1, call the socket-only `GetAppSigner(app_id)` for the stable
 application identity. It uses the fixed `70726f7669646572` (hex `provider`) material

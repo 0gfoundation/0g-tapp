@@ -49,6 +49,9 @@ http-body-util = "0.1"
 bytes = "1"
 tokio-stream = "0.1"
 sha3 = "0.10"
+# app_key::tree derives every node key from one root.
+hkdf = "0.12"
+zeroize = "1"
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa", "std"] }
 # Challenges for evidence freshness — must be random, never a counter or a clock.

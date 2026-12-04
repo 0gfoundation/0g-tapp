@@ -159,6 +159,33 @@ Take each generic key once per boot: every request adds an event carried by
 verification. See [APP_IDENTITY.md](APP_IDENTITY.md) and
 [A stable identity from the KMS](../README.md#a-stable-identity-from-the-kms).
 
+## Post-quantum transport
+
+A quantum computer recovers an elliptic-curve private key from its public key, and a signer's
+public key is public by design. Whatever hangs on such a key can therefore be recorded or
+copied today and opened then.
+
+- **Keys on the node.** tapp-server derives every key it holds — node and app signers, TLS
+  keys, the `scratch` volume key — from one random root per process by HKDF, each under a
+  purpose of its own, instead of from the node signer as before. Hash-based derivation is
+  one-way: breaking one elliptic-curve key (from its public key) gives up only that key. Each
+  app has a root of its own one level down, which `GetAppSecretKey` returns as `root_secret`;
+  the app's signer is derived from it, and the KMS derives from it its ML-KEM key and the key
+  its share is sealed with at rest (AES-256-GCM, sealed-share envelope v2) — the share was
+  previously ECIES-sealed to the node signer, and those blobs are printed to the log. A
+  quantum computer that recovers the signer's private key from its public key still learns
+  nothing about `root_secret`, or the rest. The app's TLS key and `scratch` key stay under the
+  node root: the node uses them for the app, and the app's root does not give them away.
+
+What this does **not** cover yet: the master itself. The cluster's master is a BLS12-381
+scalar, and the `group_pubkey` above is its public key, so a quantum computer derives the
+master — and with it every app key, past and future — from public data alone, no recording
+needed. Hardening the transport is the prerequisite for fixing that (a second, symmetric
+master would be distributed over exactly these channels); the master itself is the next
+step. Elliptic-curve keys an app uses as identities (signers, TLS keys) fall to a quantum
+computer through their own public keys regardless; they need post-quantum signatures, not a
+different derivation.
+
 ## Configuring a node to consume the KMS
 
 Two pieces, both usually set at claim time:

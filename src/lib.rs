@@ -569,19 +569,10 @@ impl TappServiceImpl {
         };
         let secret = match source {
             config::TlsKeySource::Local => {
-                // Create-if-missing, then derive from the signer. `get_private_key` only
-                // reads the cache, so an app asking for a certificate as its first action
-                // would otherwise find nothing.
-                self.app_key_service
-                    .get_app_key(app_id)
-                    .await
-                    .map_err(|e| Status::internal(format!("Failed to create app key: {}", e)))?;
-                let signer_key = self
-                    .app_key_service
-                    .get_private_key(app_id)
-                    .await
-                    .map_err(|e| Status::internal(format!("Failed to get app key: {}", e)))?;
-                let secret = tls_cert::derive_from_signer(&signer_key);
+                // From the key tree, beside the app's signer rather than from it: the TLS
+                // key and the chain identity are two keys doing two jobs, and holding one
+                // says nothing about the other.
+                let secret = self.app_key_service.tls_secret(app_id).to_vec();
                 let metadata =
                     identity::KeyIdentity::tls(&secret, None).map_err(Status::internal)?;
                 let changed = {
@@ -629,7 +620,7 @@ impl TappServiceImpl {
         Ok((source, secret))
     }
 
-    /// The node's own TLS identity: key derived from the COMMON signer (always
+    /// The node's own TLS identity: key derived from the node's key tree (always
     /// local — it must exist before any claim, chain, or KMS is reachable),
     /// cached under the empty app_id so `GetEvidence` with no app_id reports its
     /// public key hash in report_data. That binding is what lets a client pin
@@ -638,12 +629,7 @@ impl TappServiceImpl {
         if let Some(id) = self.tls_identities.lock().await.get("") {
             return Ok(id.clone());
         }
-        let common_key = self
-            .app_key_service
-            .get_private_key("")
-            .await
-            .map_err(|e| Status::internal(format!("common signer: {}", e)))?;
-        let secret = tls_cert::derive_from_signer(&common_key);
+        let secret = self.app_key_service.tls_secret("").to_vec();
         self.key_metadata.lock().await.record_identity(
             "",
             identity::KeyIdentity::tls(&secret, None).map_err(Status::internal)?,
@@ -1107,20 +1093,10 @@ impl TappService for TappServiceImpl {
                 boot::volume::DataMode::Plain => boot::DataPlan::Plain,
                 boot::volume::DataMode::Ram => boot::DataPlan::Ram,
                 boot::volume::DataMode::Scratch => {
-                    let keys = self.app_key_service.clone();
-                    let id = app_id.clone();
-                    boot::DataPlan::Scratch(Box::pin(async move {
-                        // Create-if-missing, then derive: the signer is local (TEE),
-                        // so scratch needs no KMS and dies with the signer — per boot.
-                        keys.get_app_key(&id)
-                            .await
-                            .map_err(|e| format!("create app key: {e}"))?;
-                        let signer_key = keys
-                            .get_private_key(&id)
-                            .await
-                            .map_err(|e| format!("get app key: {e}"))?;
-                        Ok(boot::volume::scratch_key_from_signer(&signer_key))
-                    }))
+                    // Local (the node's key tree), so scratch needs no KMS and dies with
+                    // the tree's root — per boot.
+                    let key = self.app_key_service.scratch_secret(&app_id).to_vec();
+                    boot::DataPlan::Scratch(Box::pin(async move { Ok(key) }))
                 }
             }
         };
@@ -1542,6 +1518,11 @@ impl TappService for TappServiceImpl {
                     private_key: key_response.private_key,
                     public_key: key_response.public_key,
                     eth_address: key_response.eth_address,
+                    root_secret: self
+                        .app_key_service
+                        .root_secret(&req.app_id)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default(),
                 }))
             }
             Err(e) => {
