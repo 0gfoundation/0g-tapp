@@ -235,6 +235,13 @@ pub struct KbsConfig {
     /// Retry configuration
     #[serde(default = "default_kbs_retry")]
     pub retry: RetryConfig,
+
+    /// Take the KMS's answers only hybrid-encrypted (secp256k1 + ML-KEM-768). Off by
+    /// default: a KMS that predates hybrid encryption answers in ECIES alone, which a quantum
+    /// adversary who recorded it could open later. Turn on once every KMS node in
+    /// `node_urls` speaks hybrid (its `/peers` reports `kem_pubkey_sha256`).
+    #[serde(default)]
+    pub require_hybrid: bool,
 }
 
 /// Retry configuration for KBS operations
@@ -355,6 +362,7 @@ impl Default for KbsConfig {
             timeout_seconds: default_kbs_timeout(),
             cert_path: None,
             retry: RetryConfig::default(),
+            require_hybrid: false,
         }
     }
 }

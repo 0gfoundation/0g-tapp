@@ -99,7 +99,9 @@ The consumer endpoint (`POST /app-key`) authenticates with a plain EIP-191
 signature over `GetSecretResource:{timestamp}` — no token, no allowlist file.
 The KMS recovers the signer address and answers one question against the
 TappRegistry: **is this address in `getNodeList(app_id)` right now?** If yes,
-it derives and returns the key ECIES-encrypted to the requester's public key;
+it derives the key and returns it encrypted to the requester — hybrid
+(secp256k1 + ML-KEM-768) when the request offers an ML-KEM key, ECIES to its
+public key otherwise (see [Post-quantum transport](#post-quantum-transport));
 if no, it refuses.
 
 That makes the on-chain node list the entire authorization model:
@@ -161,10 +163,28 @@ verification. See [APP_IDENTITY.md](APP_IDENTITY.md) and
 
 ## Post-quantum transport
 
-A quantum computer recovers an elliptic-curve private key from its public key, and a signer's
-public key is public by design. Whatever hangs on such a key can therefore be recorded or
-copied today and opened then.
+Every key the KMS hands out, and every partial and share its nodes pass each other, used to
+travel ECIES-encrypted to a secp256k1 key whose public half is public. A quantum computer
+recovers a private key from its public key, so all of it can be recorded today and opened
+then. From tapp-server 0.12.0 and the 0g-kms build that pairs with it, it travels
+**hybrid**: the encryption key comes from a secp256k1 ECDH secret and an ML-KEM-768
+(FIPS 203) secret together, and reading it takes both (`tapp-common/src/hybrid_kem.rs`,
+shared byte for byte with 0g-kms; format in its module docs).
 
+- **Consumer → KMS.** tapp-server makes a fresh ML-KEM key for every request and sends it
+  with the request, signed (EIP-191, `GetSecretResourceKem:{timestamp}:{sha256 of the key}`)
+  by the same app signer that signs the request. A KMS that speaks hybrid answers with
+  `"scheme": "hybrid-v1"`; an older one ignores the key and answers in ECIES, which
+  tapp-server accepts with a `KMS_ANSWER_ECIES` warning — or refuses, with
+  `[kbs] require_hybrid = true` in `config.toml`. Turn that on once every KMS node in
+  `--kbs-urls` speaks hybrid.
+- **KMS ↔ KMS.** A node asking a peer for a partial or a share offers an ML-KEM key made for
+  that one request, signed with its node key, and drops it once the answer is open — a node
+  key that leaks later does not open answers recorded before. DKG round-1 shares are pushed
+  to a node that did not ask, so they go to its standing ML-KEM key, which each node signs
+  and gossips. Any peer without one gets ECIES. 0g-kms's
+  `[pq] require_cluster` refuses the ECIES fallback, `[pq] require_consumers` refuses
+  requests without an ML-KEM key; `/peers` shows which peers are hybrid (`pq`).
 - **Keys on the node.** tapp-server derives every key it holds — node and app signers, TLS
   keys, the `scratch` volume key — from one random root per process by HKDF, each under a
   purpose of its own, instead of from the node signer as before. Hash-based derivation is

@@ -515,6 +515,9 @@ node_urls = [
     "https://kms-node-1:9443",
     "https://kms-node-2:9443",
 ]
+# Take the KMS's answers only hybrid-encrypted (secp256k1 + ML-KEM-768), refusing ECIES
+# alone; turn on once every node above speaks it (docs/KMS.md, "Post-quantum transport"):
+# require_hybrid = false
 # How long a start keeps retrying while the KMS cannot yet see a fresh registration
 # (default 240000 ms; keep it under the KMS's 300 s timestamp tolerance):
 # [kbs.retry]

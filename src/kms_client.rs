@@ -40,7 +40,7 @@ mod tests {
         };
         let client = KmsClient::new(vec![server.uri()], &retry);
         let (secret, _) = client
-            .get_encrypted_secret("fresh-app", 1, "pubkey", "signature", "")
+            .get_encrypted_secret("fresh-app", 1, "pubkey", "signature", "", KemOffer::default())
             .await
             .unwrap();
         assert_eq!(secret, vec![0xca, 0xfe]);
@@ -61,7 +61,7 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
             .await
             .unwrap();
 
@@ -98,16 +98,77 @@ mod tests {
 
         // material passed through verbatim -> matches
         let (result, _) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "deadbeef01")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "deadbeef01", KemOffer::default())
             .await
             .unwrap();
         assert_eq!(result, vec![0xca, 0xfe]);
 
         // empty material -> field omitted from the JSON body -> no match -> error
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_offered_kem_key_is_sent_and_an_absent_one_leaves_the_body_as_before() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .and(body_partial_json(
+                serde_json::json!({ "kem_pubkey": "ab12", "kem_signature": "cd34" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "encrypted_secret": "0xcafe", "scheme": "hybrid-v1" }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        let client = KmsClient::new(vec![server.uri()], &Default::default());
+
+        let offer = KemOffer {
+            public_key_hex: "ab12",
+            signature_hex: "cd34",
+        };
+        let (result, _) = client
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", offer)
+            .await
+            .unwrap();
+        assert_eq!(result, vec![0xca, 0xfe]);
+
+        // No offer: neither field is in the body (an older KMS sees the request it always did).
+        let body = serde_json::to_value(KmsRequest {
+            app_id: "a",
+            timestamp: 1,
+            pubkey: "p".into(),
+            signature: "s".into(),
+            material: "",
+            kem_pubkey: "",
+            kem_signature: "",
+        })
+        .unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "app_id": "a", "timestamp": 1, "pubkey": "p", "signature": "s" })
+        );
+    }
+
+    #[test]
+    fn the_kem_offer_message_matches_the_kms() {
+        use sha2::Digest;
+        // 0g-kms envelope::consumer_kem_message builds the same string; the KMS rejects the
+        // ML-KEM key if the two ever differ.
+        let key = [7u8; 1184];
+        assert_eq!(
+            kem_offer_message(1700000000, &key),
+            format!(
+                "GetSecretResourceKem:1700000000:{}",
+                hex::encode(sha2::Sha256::digest(key))
+            )
+        );
     }
 
     #[tokio::test]
@@ -136,7 +197,7 @@ mod tests {
             &Default::default(),
         );
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
             .await
             .unwrap();
 
@@ -159,7 +220,7 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
             .await;
 
         assert!(result.is_err());
@@ -169,7 +230,7 @@ mod tests {
     async fn test_no_nodes_configured() {
         let client = KmsClient::new(vec![], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
             .await;
 
         assert!(result.is_err());
@@ -192,6 +253,32 @@ struct KmsRequest<'a> {
     /// to the pre-material format (KMS then derives purely from app_id).
     #[serde(skip_serializing_if = "str::is_empty")]
     material: &'a str,
+    /// hex ML-KEM-768 public key for the KMS to encrypt to alongside `pubkey` (hybrid), and
+    /// the EIP-191 signature by the request key that vouches for it. Omitted when empty, so a
+    /// request without them is byte-identical to the older format; a KMS that predates them
+    /// ignores them and answers in ECIES.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    kem_pubkey: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    kem_signature: &'a str,
+}
+
+/// An ML-KEM key a key request offers to have its answer encrypted to (hybrid with the
+/// secp256k1 key), and the request key's signature over [`kem_offer_message`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KemOffer<'a> {
+    pub public_key_hex: &'a str,
+    pub signature_hex: &'a str,
+}
+
+/// What the request key signs (EIP-191) to vouch for the ML-KEM key it offers. Must match
+/// 0g-kms `envelope::consumer_kem_message`.
+pub fn kem_offer_message(timestamp: i64, kem_public_key: &[u8]) -> String {
+    format!(
+        "GetSecretResourceKem:{}:{}",
+        timestamp,
+        hex::encode(tapp_common::hybrid_kem::kem_public_key_digest(kem_public_key))
+    )
 }
 
 #[derive(Deserialize)]
@@ -473,6 +560,9 @@ pub struct KmsClient {
     /// told which verifier to believe cannot invent one — but it is the weaker mode and
     /// says so in the logs.
     pins: Option<tokio::sync::Mutex<PinSource>>,
+    /// `[kbs] require_hybrid`: refuse an answer in ECIES alone. Applied by the caller, which
+    /// holds the keys to open the answer with.
+    require_hybrid: bool,
 }
 
 /// Who answered a key request, and whether the connection to it was checked against
@@ -577,7 +667,18 @@ impl KmsClient {
             max_delay_ms: retry.max_delay_ms,
             onchain_wait_ms: retry.onchain_wait_ms,
             pins: None,
+            require_hybrid: false,
         }
+    }
+
+    /// Refuse an answer that is not hybrid-encrypted (`[kbs] require_hybrid`).
+    pub fn requiring_hybrid(mut self, on: bool) -> Self {
+        self.require_hybrid = on;
+        self
+    }
+
+    pub fn require_hybrid(&self) -> bool {
+        self.require_hybrid
     }
 
     /// Verify KMS nodes against the keys `scan_url` attests for `kms_app_id`.
@@ -687,13 +788,14 @@ impl KmsClient {
         pubkey_hex: &str,
         signature_hex: &str,
         material: &str,
+        kem: KemOffer<'_>,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(self.onchain_wait_ms);
         let mut delay = std::time::Duration::from_secs(5);
         loop {
             match self
-                .get_encrypted_secret_once(app_id, timestamp, pubkey_hex, signature_hex, material)
+                .get_encrypted_secret_once(app_id, timestamp, pubkey_hex, signature_hex, material, kem)
                 .await
             {
                 Ok(v) => return Ok(v),
@@ -740,6 +842,7 @@ impl KmsClient {
         pubkey_hex: &str,
         signature_hex: &str,
         material: &str,
+        kem: KemOffer<'_>,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
         let req = KmsRequest {
             app_id,
@@ -747,6 +850,8 @@ impl KmsClient {
             pubkey: pubkey_hex.to_string(),
             signature: signature_hex.to_string(),
             material,
+            kem_pubkey: kem.public_key_hex,
+            kem_signature: kem.signature_hex,
         };
 
         let mut last_err = anyhow!("no KMS nodes configured");
