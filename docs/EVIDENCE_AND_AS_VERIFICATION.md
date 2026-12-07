@@ -155,7 +155,10 @@ check:
 
 The list covers the whole boot: a restarted tapp-server reads it back from this boot's
 `get_secret_resource` events, and a key is listed only once its event is written. An app need
-not, and should not, ask again: every request adds an event to the log.
+not ask again. tapp-server ≥ 0.11.2 measures a key once per boot: a later request for a key the
+log already names adds no event, unless it is the first over a connection checked against
+attestation or declares an identity no earlier event did. ≤ 0.11.1 adds an event for every
+request, so an app there should keep the key in memory (0g-tapp#183).
 
 Two rules that must be remembered:
 
@@ -378,12 +381,24 @@ tapp.0g.com <operation> {"app_id","operation","result","error",
   from the successful events of the same boot. Each KMS derivation also records `kms_url`
   (the answering node) and `kms_attested` (whether its connection was checked against
   attestation).
+- In tapp-server ≥0.11.2, `get_secret_resource` events carry only what is about the key:
+  `app_id`, `operation`, `result`, `timestamp`, `material`, `kms_url`, `kms_attested`,
+  `key_commitment` and, for app-signing and TLS keys, `identity`. They no longer copy the
+  app's `compose_hash`, `volumes_hash`, `image_hash` and `deployer`, which made each event
+  about 2 KB (0g-tapp#183). The deployment that took a key is the app's latest `start_app` /
+  `start_service` / `stop_app` before the event in the log. A key the log already names is
+  measured again only when the new event would say more: the first `kms_attested: true`, or
+  an `identity` no earlier event declared.
 - Legacy snapshots may instead carry `address` and `public_key`, matching
   `runtime_data.kms_keys`, and may preserve the caller's original material spelling.
   Legacy TLS events have no `address`; current TLS identities reference a commitment.
 - Pattern: the first runtime event of each session lands on `pcrIndex=1`; subsequent ones land on `pcrIndex=4`.
 
 ### Reading key-access events with EMPTY hashes (the restart window)
+
+This applies to `get_secret_resource` events from tapp-server ≤0.11.1, which copy the app's
+hashes. From 0.11.2 they carry none, and the same bracketing below (the `stop_app` and
+`start_app` around the event) tells which compose fetched the key.
 
 In real traces, bursts of `get_app_secret_key` / `get_secret_resource` events
 appear with `compose_hash`/`volumes_hash`/`image_hash` all empty. This is not

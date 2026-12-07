@@ -1,7 +1,7 @@
 ---
 name: 0g-tapp-cli
 description: Use this skill when the user wants to deploy, manage, or troubleshoot applications on a 0G Tapp (Trusted Application Platform) server using tapp-cli. Covers start/stop apps, on-chain registration, registry login, check task status, view logs, and manage docker compose deployments across multiple remote TEE servers.
-version: 1.26.1
+version: 1.27.0
 author: 0G Labs
 tags: [0g, tapp, tee, docker, deployment, cli, onchain]
 ---
@@ -55,10 +55,13 @@ See [`docs/APP_IDENTITY.md`](../../../docs/APP_IDENTITY.md) for the wire contrac
 
 ```bash
 tapp-cli -s <server> -k 0x<key> docker-login -r <registry-host> -u <user> -p <password>
+  # or DOCKER_PASSWORD=<password> instead of -p (tapp-cli ≥0.11.3; ≤0.11.2 ignores the variable)
 tapp-cli -s <server> -k 0x<key> start-app -f docker-compose.yaml --app-id <id>   # async → task-id
 tapp-cli -s <server> -k 0x<key> start-app -f <compose> --app-id <id> \
   --register-onchain --rpc-url <rpc> --contract 0x<reg> --stake-wei 1000000000000000000
   # ↑ syncs the chain BEFORE start (pulls+measures first, txs confirm, THEN containers start);
+  #   --stake-wei only when this run registers the app or adds a node (tapp-cli ≥0.11.3;
+  #   ≤0.11.2 demands it even for updates — pass it, nothing is staked then);
   #   ONE command for first deploy / restart / machine swap / upgrade. Writes nothing if in sync.
   #   Each node's record = what THAT node runs: rewrites only this node's compose + mount
   #   files (override where they differ from the app default); never another node's, so a
@@ -91,7 +94,7 @@ tapp-cli verify-app --app-id <id> --rpc-url <rpc> --contract 0x<reg> $AS [--rela
 tapp-cli -s <server> -k 0x<key> get-tapp-info                     # server version + Owner Address (no key needed)
 tapp-cli -s <server> -k 0x<key> prune-images [--all]              # delete UNUSED images (--all removes all unused, not just dangling)
 tapp-cli -s <server> -k 0x<key> get-service-logs -f <file> [-n 100] [--download-full] # tapp-server's own logs (-n limits lines; no -f lists files; --download-full = whole file)
-tapp-cli -s <server> -k 0x<key> docker-logout                    # logout from Docker registry on this server
+tapp-cli -s <server> -k 0x<key> docker-logout [-r <registry>]    # no -r: the one registry it is logged in to (server ≥0.11.2; refused if several); ≤0.11.1 always docker.io
 ```
 
 ### verify-app: what is checked where (v0.9.0+)
@@ -287,7 +290,7 @@ tapp-cli -s /run/tapp/tapp.sock get-app-tls-cert --app-id <id> \
 ```
 These three hand over **private key material** and from v0.4.0 are served **only on the Unix socket**. Over TCP — including `http://localhost:50051` and `host.docker.internal:50051` — they return `PermissionDenied` ("served only on the tapp Unix socket"). Before v0.4.0 any host that could reach `:50051` could pull any app's private key; that is now closed.
 
-`get-secret-resource` (tapp-cli ≥0.11.1, tapp-server ≥0.11.1) prints opaque secret bytes, `commitment_scheme`, the canonical Poseidon commitment, and the explicit measurement result. It does not infer an address or signing algorithm. Stable secp256k1 applications use the socket-only `GetAppSigner` RPC with fixed hex(`provider`) material; TLS uses its own P-256 typed identity. Both typed identities refer to the same commitment format in runtime data and the replayed event log. Take generic keys **once per boot** and keep them in memory: every retrieval adds an event carried by verification. `--material` must be hex of at most 256 bytes (`INVALID_ARGUMENT` otherwise). Legacy server snapshots additionally returned inferred secp256k1 address/public-key fields, now reserved.
+`get-secret-resource` (tapp-cli ≥0.11.1, tapp-server ≥0.11.1) prints opaque secret bytes, `commitment_scheme`, the canonical Poseidon commitment, and the explicit measurement result. It does not infer an address or signing algorithm. Stable secp256k1 applications use the socket-only `GetAppSigner` RPC with fixed hex(`provider`) material; TLS uses its own P-256 typed identity. Both typed identities refer to the same commitment format in runtime data and the replayed event log. Take generic keys **once per boot** and keep them in memory. Every verification carries the whole event log and the AS refuses past 4 MiB (#183): tapp-server ≤0.11.1 adds a 1–2 KB event for every retrieval; ≥0.11.2 adds about 0.5 KB once per key per boot (a repeat adds nothing unless it is the first over an attested KMS connection), so only the number of distinct keys grows the log. `--material` must be hex of at most 256 bytes (`INVALID_ARGUMENT` otherwise). Legacy server snapshots additionally returned inferred secp256k1 address/public-key fields, now reserved.
 
 - `-k` is **not** needed: reaching the socket *is* the authorization. Anything that can open the socket can read every app's secrets, so never bind-mount it into an untrusted container.
 - A container that needs them mounts the socket instead of using `extra_hosts`:

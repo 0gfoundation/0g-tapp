@@ -1148,13 +1148,14 @@ TLS uses a separate P-256 declaration under material `746c73`.
 Commitment parameters and future proof boundaries are described in
 [APP_IDENTITY.md](docs/APP_IDENTITY.md). The node signer and on-chain node
 registration remain unchanged. Cache secrets in memory rather than repeatedly
-fetching them: each generic fetch adds an event to the log carried by verification.
+fetching them: tapp-server ≥ 0.11.2 measures each key once per boot, but ≤ 0.11.1 adds an
+event to the log carried by verification for every fetch.
 
 **Legacy implementations that emitted `kms_keys`** interpreted generic secrets as secp256k1 keys:
 
 - Those legacy responses carried `eth_address` (20 bytes) and `compressed_public_key` (33 bytes), shown by grpcurl as base64-encoded `ethAddress` and `compressedPublicKey`. Legacy CLI snapshots printed them in hex. These fields are now reserved; current generic secrets carry a commitment rather than an inferred signing identity.
 - From then to the end of the boot, `GetEvidence` for the app lists the key in `runtime_data.kms_keys` (see [Trusted Execution Environment](#trusted-execution-environment)). A restarted tapp-server reads the list back from this boot's `get_secret_resource` events, which name the same address; a key is listed only once its event is written.
-- **Ask once per boot.** Every request adds an event (about 1 KB) to the event log, and every verification carries the whole log: an AS on default settings refuses a request past 4 MiB, at which point the node fails verification, and with attested admission on, the KMS. Keep the key in memory instead of asking again.
+- **Ask once per boot.** Every verification carries the whole event log, and an AS on default settings refuses a request past 4 MiB, at which point the node fails verification, and with attested admission on, the KMS. tapp-server ≥ 0.11.2 adds one event of about 0.5 KB per key per boot: asking again for a key the log already names adds nothing, unless this answer is the first to come over a connection checked against attestation. tapp-server ≤ 0.11.1 adds an event of 1–2 KB (it copies the app's hashes) for every request, enough to reach the limit after one or two thousand ([#183](https://github.com/0gfoundation/0g-tapp/issues/183)). Keep the key in memory instead of asking again; each distinct key still adds an event.
 - A verifier that checks the evidence learns that this TEE, registered on chain for the app, holds the key. `verify-app` lists each node's keys and fails the run when more than one key is attested for a material.
 - `material` must be hex (digits in either case, with an optional `0x`) of at most 256 bytes; anything else is refused with `INVALID_ARGUMENT` before the KMS is asked.
 - Whatever holds the socket and names the app adds to its list, including `get-secret-resource` run on the host.

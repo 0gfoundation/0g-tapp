@@ -239,7 +239,7 @@ enum Commands {
         /// The replace case is the common one: a restart re-derives the signer, so
         /// the address on chain belongs to an instance that no longer exists. To
         /// grow a one-node app to two, pass --add-node.
-        #[arg(long, verbatim_doc_comment, requires_all = ["rpc_url", "contract", "stake_wei"])]
+        #[arg(long, verbatim_doc_comment, requires_all = ["rpc_url", "contract"])]
         register_onchain: bool,
 
         /// Ethereum RPC URL (with --register-onchain)
@@ -250,7 +250,8 @@ enum Commands {
         #[arg(long)]
         contract: Option<String>,
 
-        /// Stake in wei for registerApp/addNode, >= minStakeAmount (with --register-onchain)
+        /// Stake in wei for registerApp/addNode, >= minStakeAmount (with --register-onchain).
+        /// Needed only when this run registers the app or adds a node; updates take none
         #[arg(long)]
         stake_wei: Option<u128>,
 
@@ -573,14 +574,16 @@ enum Commands {
         #[arg(short, long)]
         username: String,
 
-        /// Password (or use DOCKER_PASSWORD env var)
-        #[arg(short, long)]
+        /// Password, or set DOCKER_PASSWORD, which keeps it out of the shell history and
+        /// the process list
+        #[arg(short, long, env = "DOCKER_PASSWORD", hide_env_values = true)]
         password: String,
     },
 
     /// Logout from Docker registry
     DockerLogout {
-        /// Registry URL (default: docker.io)
+        /// Registry URL (default: the one registry the node is logged in to; docker.io
+        /// when it is logged in to none; refused when it is logged in to several)
         #[arg(short, long)]
         registry: Option<String>,
     },
@@ -969,7 +972,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &app_id,
                     rpc_url.unwrap(),
                     contract.unwrap(),
-                    stake_wei.unwrap(),
+                    stake_wei,
                     &private_key,
                     old_signer.as_deref(),
                     add_node,
@@ -1118,12 +1121,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             password,
         } => {
             let private_key = require_private_key(&cli.private_key)?;
-            // Check environment variable if password is empty
-            let password = if password.is_empty() {
-                std::env::var("DOCKER_PASSWORD").unwrap_or_default()
-            } else {
-                password
-            };
             docker_login(&cli.server, registry, username, password, private_key).await?;
         }
         Commands::DockerLogout { registry } => {
@@ -1887,7 +1884,7 @@ async fn ensure_registered_onchain(
     app_id: &str,
     rpc_url: String,
     contract: String,
-    stake_wei: u128,
+    stake_wei: Option<u128>,
     private_key: &str,
     old_signer: Option<&str>,
     add_node: bool,
@@ -1911,6 +1908,9 @@ async fn ensure_registered_onchain(
             )
             .into());
         }
+    } else if stake_wei.is_none() {
+        // Said now rather than after measuring, which can take minutes of image pulls.
+        return Err(STAKE_NEEDED.into());
     }
     let stated_old = match old_signer {
         Some(s) => Some(
@@ -1986,6 +1986,12 @@ async fn ensure_registered_onchain(
         println!("✓ On-chain registration already matches this deployment");
         return Ok(None);
     }
+    // Only registerApp and addNode take a stake; the updates do not.
+    let stake_wei = match stake_wei {
+        Some(wei) => wei,
+        None if steps.iter().any(SyncStep::takes_stake) => return Err(STAKE_NEEDED.into()),
+        None => 0,
+    };
 
     let params = OnchainParams {
         rpc_url: rpc_url.clone(),
@@ -2220,6 +2226,19 @@ enum SyncStep {
     /// every other node's declaration — reported, not written.
     ImagesDifferFromApp,
 }
+
+impl SyncStep {
+    /// registerApp and addNode send a stake; the update calls do not.
+    fn takes_stake(&self) -> bool {
+        matches!(
+            self,
+            SyncStep::RegisterApp { .. } | SyncStep::AddNode { .. }
+        )
+    }
+}
+
+const STAKE_NEEDED: &str = "--stake-wei is required: this run registers the app or adds a \
+                            node, and both take a stake (>= minStakeAmount)";
 
 /// Decide what the chain needs, from what it says and what was deployed. Pure, so
 /// every case is testable without a node or a chain.
