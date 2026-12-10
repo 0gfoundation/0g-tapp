@@ -96,13 +96,31 @@ TDX CVMs, attested and pinned like everything else.
 ## Why on-chain registration is the credential
 
 The consumer endpoint (`POST /app-key`) authenticates with a plain EIP-191
-signature over `GetSecretResource:{timestamp}` — no token, no allowlist file.
+signature by the app signer — no token, no allowlist file.
 The KMS recovers the signer address and answers one question against the
 TappRegistry: **is this address in `getNodeList(app_id)` right now?** If yes,
 it derives the key and returns it encrypted to the requester — hybrid
 (secp256k1 + ML-KEM-768) when the request offers an ML-KEM key, ECIES to its
 public key otherwise (see [Post-quantum transport](#post-quantum-transport));
 if no, it refuses.
+
+The signature covers the whole request (`request_signature`, tapp-server ≥ 0.12.0):
+
+```
+GetSecretResource:v2:{timestamp}:{nonce}:{version}:{material hex}:{pubkey hex}:{sha256(kem_pubkey) hex, or empty}:{app_id}
+```
+
+`nonce` is random for every request, and the KMS takes a request once: tapp-server signs every
+attempt anew, retries included. The KMS node that coordinates the derivation forwards the
+signed request to every node it asks for a partial, and each checks it itself — that an app
+signer asked for this `(app_id, material)`, and for a version-2 key before giving a K answer —
+so a node, or whoever holds a node's key, can no longer collect partials for keys no app asked
+for. A node serves a request for the first coordinator that brings it only.
+
+tapp-server also signs `GetSecretResource:{timestamp}` (`signature`) for a KMS that predates
+this, which checks nothing else: whoever saw such a request could change the rest of it within
+the timestamp window. The KMS refuses that form under `[auth] require_full_consumers`, and a
+version-2 key needs the full signature always.
 
 That makes the on-chain node list the entire authorization model:
 
@@ -224,8 +242,9 @@ by itself where the key is an identity or protects data already written:
 | `get-secret-resource` / `GetSecretResource` | 1 unless the app asks for 2 (`key_version: 2`, tapp-cli `--key-version 2`). An app moves its own data: take both keys, decrypt with 1, encrypt with 2. |
 | `GetAppSigner` (`70726f7669646572`), `tls-key-source = kms` (`746c73`) | 1. These are identities: their public keys are known outside, and a version-2 key would be a new address or certificate. |
 
-How the version is kept honest on the way: the request's `version` is in no signature and the
-response's is in the clear, so the KMS seals a version-2 key under its own context
+How the version is kept honest on the way: the request's `version` is in its signature, but the
+response's is in the clear, and a KMS that predates `request_signature` checks no signature
+over the request's. So the KMS seals a version-2 key under its own context
 (`0g-kms/app-key/v2`) and tapp-server opens it only under that one. Someone on the path who
 strips the version from the request and writes it back into the response hands over a
 version-1 key that does not open as version 2. A KMS node that predates versions answers

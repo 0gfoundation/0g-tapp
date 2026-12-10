@@ -355,44 +355,30 @@ async fn kms_derive_with(
 
     // ecies expects uncompressed secp256k1 pubkey: 0x04 || 64 bytes
     let pubkey_uncompressed = [&[0x04u8], secp256k1_pubkey_64.as_slice()].concat();
-    let pubkey_hex = hex::encode(&pubkey_uncompressed);
-
-    // Sign KMS request: EIP-191 personal_sign over "GetSecretResource:{timestamp}"
-    // (KMS server verifies via ecrecover, so signature must be 65-byte r||s||v).
-    let timestamp = chrono::Utc::now().timestamp();
-    let message = signature_auth::build_sign_message("GetSecretResource", timestamp);
-    let signature = app_key::sign_message_eip191(&private_key, message.as_bytes())
-        .map_err(|e| Status::internal(format!("Failed to sign KMS request: {}", e)))?;
-    let signature_hex = hex::encode(&signature);
 
     // Offer an ML-KEM key, fresh for this request, so a KMS that speaks hybrid answers in
     // secp256k1 + ML-KEM-768: recorded today, the answer stays shut even once a quantum
-    // computer recovers the app signer from its public key. Signed with the request key, so
-    // the KMS knows the key is ours and not one swapped in on the way.
+    // computer recovers the app signer from its public key.
     let kem = tapp_common::hybrid_kem::KemKeyPair::generate();
-    let kem_public_hex = hex::encode(kem.public_key());
-    let kem_signature = app_key::sign_message_eip191(
-        &private_key,
-        kms_client::kem_offer_message(timestamp, kem.public_key()).as_bytes(),
-    )
-    .map_err(|e| Status::internal(format!("Failed to sign KMS request: {}", e)))?;
-    let kem_signature_hex = hex::encode(&kem_signature);
 
-    // `material` is opaque derivation material forwarded verbatim (empty = omitted, derives
-    // purely from the app_id namespace as before) — see issue #33.
+    // Signed by the client for every attempt, over the whole request (EIP-191; the KMS
+    // recovers the signer and checks it against the app's on-chain signers), and over the
+    // timestamp alone for a KMS that predates that. `material` is opaque derivation material
+    // forwarded verbatim (empty = omitted, derives purely from the app_id namespace as before)
+    // — see issue #33.
+    let sign = |message: &[u8]| -> anyhow::Result<Vec<u8>> {
+        app_key::sign_message_eip191(&private_key, message)
+            .map_err(|e| anyhow::anyhow!("Failed to sign KMS request: {}", e))
+    };
+    let request = kms_client::KeyRequest {
+        app_id,
+        pubkey: &pubkey_uncompressed,
+        material,
+        kem_public_key: Some(kem.public_key()),
+        key_version,
+    };
     let (encrypted, answer) = kms
-        .get_encrypted_secret(
-            app_id,
-            timestamp,
-            &pubkey_hex,
-            &signature_hex,
-            material,
-            kms_client::KemOffer {
-                public_key_hex: &kem_public_hex,
-                signature_hex: &kem_signature_hex,
-            },
-            key_version,
-        )
+        .get_encrypted_secret(&request, &sign)
         .await
         .map_err(|e| Status::unavailable(format!("KMS request failed: {}", e)))?;
 
@@ -409,7 +395,7 @@ async fn kms_derive_with(
 /// Decrypt what the KMS sent: hybrid from a KMS that speaks it, ECIES from one that predates
 /// it — unless `[kbs] require_hybrid`, so a downgrade cannot pass without notice. A version-2
 /// key comes only hybrid, sealed under its own context: that is what proves its version, which
-/// is in no signature and in the clear in the response.
+/// is in the clear in the response (see `kms_client::CONTEXT_KMS_APP_KEY_V2`).
 fn open_kms_answer(
     private_key: &[u8],
     kem: &tapp_common::hybrid_kem::KemKeyPair,
