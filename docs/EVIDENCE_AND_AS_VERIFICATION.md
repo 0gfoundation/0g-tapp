@@ -111,7 +111,7 @@ report_data = sha512(runtime_data)
 |---|---|
 | `app_id` | ≥0.11.1: exact application namespace; empty for the common node identity |
 | `identities` | ≥0.11.1: typed node/app/TLS public keys with algorithm, encoding, source, derivation and optional KMS commitment reference |
-| `key_commitments` | ≥0.11.1: canonical Poseidon commitments to opaque KMS secrets, scoped to app id and material |
+| `key_commitments` | ≥0.11.1: canonical Poseidon commitments to opaque KMS secrets, scoped to app id and material; ≥0.12.0 also under `poseidon-bn254-4-v2`, for a version-2 KMS key |
 | `kms_keys` | Legacy secp256k1 address/public-key declarations; new generic KMS retrievals do not populate this list |
 | `nonce` | the caller-supplied challenge (`--nonce`, ≤64 bytes), echoed back verbatim |
 | `signer` | the app's TEE-derived signer EVM address (20 bytes), i.e. the identity registered on-chain |
@@ -119,7 +119,9 @@ report_data = sha512(runtime_data)
 | `tls_public_key` | sha256 of the app's TLS public key (SubjectPublicKeyInfo); absent if the app has never requested a TLS key |
 
 **Current typed identities (≥0.11.1):** validate the app id, canonical
-`poseidon-bn254-4-v1` commitment and material, exact role/algorithm/derivation,
+`poseidon-bn254-4-v1` commitment (or `poseidon-bn254-4-v2` for a version-2 KMS key,
+≥0.12.0; [KMS.md](KMS.md#version-2-keys)) and material — one commitment per material and
+scheme, on a node and across the app's nodes —, exact role/algorithm/derivation,
 compressed public key, and matching successful `get_secret_resource` events for
 KMS references. Derive the app signer's Ethereum address from its secp256k1 public
 key and the TLS SPKI hash from its P-256 public key; compare node/TLS legacy fields.
@@ -333,7 +335,7 @@ while o + 12 <= len(log):
 | `runtime_data.signer` | = on-chain signerAddress | see above |
 | `runtime_data.nonce` | = the challenge sent with this request | only checked if `--nonce` was passed |
 | `runtime_data.tls_public_key` | = sha256 of the certificate public key obtained in the handshake | may be absent (app never requested a TLS key) |
-| `runtime_data.identities` / `key_commitments` | exact app/role/algorithm/source/derivation, public-key/address/SPKI correspondence, canonical commitments and matching successful replayed events | ≥0.11.1; see [APP_IDENTITY.md](APP_IDENTITY.md) |
+| `runtime_data.identities` / `key_commitments` | exact app/role/algorithm/source/derivation, public-key/address/SPKI correspondence, canonical commitments (one per material and scheme) and matching successful replayed events | ≥0.11.1; see [APP_IDENTITY.md](APP_IDENTITY.md) |
 | Legacy `runtime_data.kms_keys` | each `address` = the address of its `public_key`; one address per material across the app's nodes; each key named by a `get_secret_resource` event of the app with `kms_attested: true` and a `kms_url` you trust | legacy schema compatibility; see §② |
 | compose / volumes / image hash | = corresponding on-chain field | see §① encoding rules |
 

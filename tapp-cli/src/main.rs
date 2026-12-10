@@ -663,6 +663,12 @@ enum Commands {
         /// (e.g. AgenticID: chainId || contractAddress || sealId)
         #[arg(short, long, default_value = "")]
         material: String,
+
+        /// Which key of the material: 1 (the KMS's BLS master alone, as always) or 2 (the BLS
+        /// master and the KMS's symmetric master K together; a different key; tapp-server >= 0.12.0
+        /// and a KMS cluster with version-2 keys)
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=2))]
+        key_version: u32,
     },
 
     /// Start a specific service within an app
@@ -1283,8 +1289,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::GetAppSecretKey { app_id, json } => {
             get_app_secret_key(&cli.server, app_id, json).await?;
         }
-        Commands::GetSecretResource { app_id, material } => {
-            get_secret_resource(&cli.server, app_id, material).await?;
+        Commands::GetSecretResource {
+            app_id,
+            material,
+            key_version,
+        } => {
+            get_secret_resource(&cli.server, app_id, material, key_version).await?;
         }
         Commands::StartService {
             app_id,
@@ -4300,12 +4310,14 @@ async fn get_secret_resource(
     server: &str,
     app_id: String,
     material: String,
+    key_version: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut client = create_client(server).await?;
 
     let request = Request::new(GetSecretResourceRequest {
         app_id: app_id.clone(),
         material,
+        key_version,
     });
 
     let response = match client.get_secret_resource(request).await {
@@ -4324,9 +4336,19 @@ async fn get_secret_resource(
         eprintln!("✗ {}", result.message);
         std::process::exit(1);
     }
+    // 0 from a tapp-server that predates versions: it ignored the request's and answered 1.
+    let answered = result.key_version.max(1);
+    if answered != key_version {
+        eprintln!(
+            "✗ asked for a version-{key_version} key and got version {answered}: this \
+             tapp-server predates version-2 keys (needs >= 0.12.0)"
+        );
+        std::process::exit(1);
+    }
 
     println!("✓ Secret resource retrieved");
     println!("  App ID: {}", app_id);
+    println!("  Key version: {}", answered);
     println!("  Secret (hex): 0x{}", hex::encode(&result.secret));
     if !result.commitment.is_empty() {
         println!("  Commitment scheme: {}", result.commitment_scheme);

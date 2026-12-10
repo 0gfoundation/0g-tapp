@@ -144,7 +144,7 @@ namespaces in use:
 | `""` (empty) | apps, via `get-secret-resource` on the socket | the app's base secret, free-form use |
 | `746c73` (`"tls"`) | tapp-server, `tls-key-source = kms` | the app's stable TLS key (same cert across boots — what lets Let's Encrypt issuance survive; see [APP_TLS.md](APP_TLS.md)) |
 | `70726f7669646572` (`"provider"`) | tapp-server, `GetAppSigner` | stable secp256k1 application signer; compatible with existing sandbox KMS provider addresses |
-| `666465` (`"fde"`) | tapp-server, encrypted data volumes | the LUKS passphrase of the app's `data/` volume (see the README's data-modes section) |
+| `666465` (`"fde"`) | tapp-server, encrypted data volumes | the LUKS passphrase of the app's `data/` volume (see the README's data-modes section); the version-2 key whenever the KMS gives one ([Version-2 keys](#version-2-keys)) |
 
 Not in this table: `scratch` volume keys and everything `local` — those derive
 from the node's own signer precisely because they must **not** survive a boot.
@@ -152,7 +152,8 @@ The empty app_id (the node's common signer) is refused by `get-secret-resource`;
 node-scoped material is not servable to app containers.
 
 From tapp-server 0.11.1, fetched KMS secrets are opaque 32-byte values. tapp records
-the fixed `poseidon-bn254-4-v1` commitment in the SHA384 event log and in
+the fixed `poseidon-bn254-4-v1` commitment (`poseidon-bn254-4-v2` for a version-2 key,
+tapp-server ≥0.12.0) in the SHA384 event log and in
 `runtime_data.key_commitments`; it never infers a signing curve from a generic
 secret. Dedicated app-signer and TLS paths additionally publish typed public keys
 in `runtime_data.identities`, referencing the same commitment format. The old
@@ -197,14 +198,55 @@ shared byte for byte with 0g-kms; format in its module docs).
   nothing about `root_secret`, or the rest. The app's TLS key and `scratch` key stay under the
   node root: the node uses them for the app, and the app's root does not give them away.
 
-What this does **not** cover yet: the master itself. The cluster's master is a BLS12-381
+What the transport does not cover: the master itself. The cluster's master is a BLS12-381
 scalar, and the `group_pubkey` above is its public key, so a quantum computer derives the
-master — and with it every app key, past and future — from public data alone, no recording
-needed. Hardening the transport is the prerequisite for fixing that (a second, symmetric
-master would be distributed over exactly these channels); the master itself is the next
-step. Elliptic-curve keys an app uses as identities (signers, TLS keys) fall to a quantum
-computer through their own public keys regardless; they need post-quantum signatures, not a
-different derivation.
+master — and with it every app key derived from it alone, past and future — from public data,
+no recording needed. That is what version-2 keys are for (below). Elliptic-curve keys an app
+uses as identities (signers, TLS keys) fall to a quantum computer through their own public keys
+regardless; they need post-quantum signatures, not a different derivation.
+
+## Version-2 keys
+
+A KMS cluster with version-2 keys (0g-kms, paired with tapp-server 0.12.0) holds a second,
+symmetric master K beside the BLS one: random 32-byte sub-keys spread over the nodes so that
+any threshold of them together hold all of it and fewer do not, with no public key at all
+(0g-kms `docs/CLUSTER.md` §7). The cluster makes K by itself once every node runs a build that
+can hold it. A **version-2 key** is `HKDF(version-1 key ‖ F_K(app_id, material))`: it needs both
+masters, so a quantum computer that derives the BLS master from `group_pubkey` still lacks it.
+K is never refreshed (that would change every version-2 key); the BLS shares still are.
+
+The two versions are **different keys** of the same `(app_id, material)`, so nothing switches
+by itself where the key is an identity or protects data already written:
+
+| consumer | version |
+|---|---|
+| encrypted data volumes (`666465`) | **2 whenever the KMS gives it.** A new volume is made on version 2; an existing version-1 volume is moved at the app's next start — its files copied into a fresh version-2 volume (a new LUKS volume key too), the old image deleted. Without a version-2 key (a cluster without K yet, or not reachable) the volume stays, or is made, on version 1 with a warning, and a later start moves it. A volume on version 2 never goes back: without that key its start fails. |
+| `get-secret-resource` / `GetSecretResource` | 1 unless the app asks for 2 (`key_version: 2`, tapp-cli `--key-version 2`). An app moves its own data: take both keys, decrypt with 1, encrypt with 2. |
+| `GetAppSigner` (`70726f7669646572`), `tls-key-source = kms` (`746c73`) | 1. These are identities: their public keys are known outside, and a version-2 key would be a new address or certificate. |
+
+How the version is kept honest on the way: the request's `version` is in no signature and the
+response's is in the clear, so the KMS seals a version-2 key under its own context
+(`0g-kms/app-key/v2`) and tapp-server opens it only under that one. Someone on the path who
+strips the version from the request and writes it back into the response hands over a
+version-1 key that does not open as version 2. A KMS node that predates versions answers
+version 1 to anything; tapp-server skips it for the next node.
+
+In evidence, each key taken is committed under the scheme of its version (`poseidon-bn254-4-v1`
+or `poseidon-bn254-4-v2`, see [KMS_COMMITMENT.md](KMS_COMMITMENT.md)), and the rule a verifier
+checks — one commitment per material — is one per material **and scheme**: an app that moves
+takes both keys of a material in one boot. A tapp-cli before 0.12.0 does not know the version-2
+scheme and fails such evidence as `unsupported commitment scheme`; upgrade it first.
+
+**Rollout order.** Nothing takes a version-2 key until the KMS cluster holds K, and the cluster
+makes K by itself as soon as all its nodes run a build that can. So upgrade, in this order:
+the Scan (its own identity check must accept `poseidon-bn254-4-v2` and one commitment per
+material *and scheme* — until then it withdraws the identities of any node that took a
+version-2 key, `identities_verified: false`, though its `verified` is unaffected), tapp-cli,
+tapp-server — and the KMS cluster last.
+
+Moving does not reach what was already copied: an image someone kept from before the move still
+opens with the version-1 key, and so, one day, with a quantum computer. Version 2 protects what
+is written from then on.
 
 ## Configuring a node to consume the KMS
 

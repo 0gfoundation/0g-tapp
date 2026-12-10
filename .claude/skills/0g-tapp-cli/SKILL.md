@@ -1,7 +1,7 @@
 ---
 name: 0g-tapp-cli
 description: Use this skill when the user wants to deploy, manage, or troubleshoot applications on a 0G Tapp (Trusted Application Platform) server using tapp-cli. Covers start/stop apps, on-chain registration, registry login, check task status, view logs, and manage docker compose deployments across multiple remote TEE servers.
-version: 1.30.0
+version: 1.31.0
 author: 0G Labs
 tags: [0g, tapp, tee, docker, deployment, cli, onchain]
 ---
@@ -287,13 +287,15 @@ tapp-cli verify-signature -m "hello" --signature 0x<hex> --public-key 0x<64-byte
 ### Socket-only commands — key material (v0.4.0+)
 ```bash
 tapp-cli -s /run/tapp/tapp.sock get-app-secret-key --app-id <id> [--json]              # TEE-derived secret key
-tapp-cli -s /run/tapp/tapp.sock get-secret-resource --app-id <id> [--material <hex>]    # KMS-derived secret
+tapp-cli -s /run/tapp/tapp.sock get-secret-resource --app-id <id> [--material <hex>] [--key-version 1|2]   # KMS-derived secret
 tapp-cli -s /run/tapp/tapp.sock get-app-tls-cert --app-id <id> \
   [--out-key key.pem --out-cert cert.pem]                                              # TLS key + cert (see below)
 ```
 These three hand over **private key material** and from v0.4.0 are served **only on the Unix socket**. Over TCP — including `http://localhost:50051` and `host.docker.internal:50051` — they return `PermissionDenied` ("served only on the tapp Unix socket"). Before v0.4.0 any host that could reach `:50051` could pull any app's private key; that is now closed.
 
 `get-secret-resource` (tapp-cli ≥0.11.1, tapp-server ≥0.11.1) prints opaque secret bytes, `commitment_scheme`, the canonical Poseidon commitment, and the explicit measurement result. It does not infer an address or signing algorithm. Stable secp256k1 applications use the socket-only `GetAppSigner` RPC with fixed hex(`provider`) material; TLS uses its own P-256 typed identity. Both typed identities refer to the same commitment format in runtime data and the replayed event log. Take generic keys **once per boot** and keep them in memory: every retrieval adds an event carried by verification. `--material` must be hex of at most 256 bytes (`INVALID_ARGUMENT` otherwise). Legacy server snapshots additionally returned inferred secp256k1 address/public-key fields, now reserved.
+
+`--key-version 2` (tapp-cli and tapp-server ≥0.12.0, a KMS cluster with version-2 keys) asks for the material's **version-2 key**: derived from the KMS's BLS master and its symmetric master K together, so a quantum computer cannot recompute it from the KMS's public key. It is a **different key** from version 1 (the default, as before) — an app moving data takes both: decrypt with 1, encrypt with 2. Its commitment scheme is `poseidon-bn254-4-v2`; evidence may carry one commitment per material and scheme. Fails when the KMS has no version-2 keys yet; an older tapp-server answers version 1, which the CLI refuses. Identities (`GetAppSigner`, KMS TLS) stay on version 1. See docs/KMS.md "Version-2 keys".
 
 - `-k` is **not** needed: reaching the socket *is* the authorization. Anything that can open the socket can read every app's secrets, so never bind-mount it into an untrusted container.
 - A container that needs them mounts the socket's directory, read-only, instead of using `extra_hosts`:
@@ -402,7 +404,7 @@ Scans `volumes:` and uploads sources starting with `./` (files or dirs, recursiv
 
 ### Data volumes & encryption (FDE servers, 0g-tapp#107+)
 
-Each app gets its **own encrypted volume** (LUKS; key derived per-app by the KMS cluster under the `fde` namespace, stored nowhere), mounted at `<app_dir>/data` before containers start. Where data lands decides what protects it:
+Each app gets its **own encrypted volume** (LUKS; key derived per-app by the KMS cluster under the `fde` namespace, stored nowhere), mounted at `<app_dir>/data` before containers start. With a KMS cluster that has version-2 keys (tapp-server ≥0.12.0) the volume is keyed by the version-2 key: new volumes are made so, and an existing one is **moved at the app's next start** (files copied into a fresh volume, old image deleted; needs free disk for a copy of what it holds, else it stays on version 1 with a warning and the next start retries). A volume on version 2 never goes back. Where data lands decides what protects it:
 
 | compose writes to | where it lives | encrypted | survives reboot |
 |---|---|---|---|
@@ -436,6 +438,7 @@ Each app gets its **own encrypted volume** (LUKS; key derived per-app by the KMS
 | on-chain `imageHashes` empty `[]` / `Image Hash: {}` | tapp-server bug: old binary parses `docker compose images --format json` (a JSON array) line-by-line as NDJSON → 0 images. **Server-side**: only fixed by deploying the current tapp-server build (array parsing). prune/re-register won't help. Confirm via `get-app-info`. |
 | `app already exists` (register) | app-id taken globally; use add-node/update-node |
 | `fde_volume_key - KMS refused the volume key` | app not registered on-chain for THIS node's signer (`start-app --register-onchain`), or KMS trust anchor missing (`update-trust-anchors --scan-url --scan-pubkey`), or the KMS cluster is actually down |
+| `KMS refused the volume key (version 2)` (tapp-server ≥0.12.0) | the app's volume is on a version-2 key and the KMS gave none (a cluster without version-2 keys, e.g. pointed at another KMS): no fallback to the old image by design. Point the node at the cluster the volume was made with |
 | KMS refused the volume key: `attestation not verified: GetEvidence: … App <id> not found`, right after registering | the scan looked for the app on the node before its StartApp arrived and keeps that answer for about a minute. Run `start-app` again **without** `--register-onchain` after a minute. tapp-cli ≥ 0.11.0 signs the StartApp before the registry transaction to avoid it |
 | `gas tip cap ... below minimum` (cast send) | add `--legacy --gas-price 3000000000` |
 

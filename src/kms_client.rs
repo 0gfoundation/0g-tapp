@@ -40,7 +40,15 @@ mod tests {
         };
         let client = KmsClient::new(vec![server.uri()], &retry);
         let (secret, _) = client
-            .get_encrypted_secret("fresh-app", 1, "pubkey", "signature", "", KemOffer::default())
+            .get_encrypted_secret(
+                "fresh-app",
+                1,
+                "pubkey",
+                "signature",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await
             .unwrap();
         assert_eq!(secret, vec![0xca, 0xfe]);
@@ -61,7 +69,15 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await
             .unwrap();
 
@@ -98,14 +114,30 @@ mod tests {
 
         // material passed through verbatim -> matches
         let (result, _) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "deadbeef01", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "deadbeef01",
+                KemOffer::default(),
+                1,
+            )
             .await
             .unwrap();
         assert_eq!(result, vec![0xca, 0xfe]);
 
         // empty material -> field omitted from the JSON body -> no match -> error
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await;
         assert!(result.is_err());
     }
@@ -134,7 +166,7 @@ mod tests {
             signature_hex: "cd34",
         };
         let (result, _) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", offer)
+            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", offer, 1)
             .await
             .unwrap();
         assert_eq!(result, vec![0xca, 0xfe]);
@@ -148,12 +180,78 @@ mod tests {
             material: "",
             kem_pubkey: "",
             kem_signature: "",
+            version: 1,
         })
         .unwrap();
         assert_eq!(
             body,
             serde_json::json!({ "app_id": "a", "timestamp": 1, "pubkey": "p", "signature": "s" })
         );
+    }
+
+    #[tokio::test]
+    async fn a_version_2_request_says_so_and_takes_only_a_version_2_answer() {
+        use wiremock::matchers::body_partial_json;
+
+        // Node 1 predates versions: it ignores the field and answers version 1, with no
+        // `version` at all. Node 2 answers what was asked.
+        let old = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x01" })),
+            )
+            .mount(&old)
+            .await;
+        let new = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .and(body_partial_json(serde_json::json!({ "version": 2 })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x02", "version": 2 })),
+            )
+            .mount(&new)
+            .await;
+
+        let both = KmsClient::new(vec![old.uri(), new.uri()], &Default::default());
+        let (secret, answer) = both
+            .get_encrypted_secret("myapp", 1, "p", "s", "", KemOffer::default(), 2)
+            .await
+            .unwrap();
+        assert_eq!((secret, answer.url), (vec![0x02], new.uri()));
+
+        // With only the old node, version 2 is refused, saying why; version 1 is what it was.
+        let only_old = KmsClient::new(vec![old.uri()], &Default::default());
+        let refused = only_old
+            .get_encrypted_secret("myapp", 1, "p", "s", "", KemOffer::default(), 2)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("predates version-2 keys"),
+            "{refused}"
+        );
+        let (secret, _) = only_old
+            .get_encrypted_secret("myapp", 1, "p", "s", "", KemOffer::default(), 1)
+            .await
+            .unwrap();
+        assert_eq!(secret, vec![0x01]);
+
+        // And a version-1 request is not answered by a version-2 key either.
+        let only_new_v2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x02", "version": 2 })),
+            )
+            .mount(&only_new_v2)
+            .await;
+        assert!(KmsClient::new(vec![only_new_v2.uri()], &Default::default())
+            .get_encrypted_secret("myapp", 1, "p", "s", "", KemOffer::default(), 1)
+            .await
+            .is_err());
     }
 
     #[test]
@@ -197,7 +295,15 @@ mod tests {
             &Default::default(),
         );
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await
             .unwrap();
 
@@ -220,7 +326,15 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await;
 
         assert!(result.is_err());
@@ -230,7 +344,15 @@ mod tests {
     async fn test_no_nodes_configured() {
         let client = KmsClient::new(vec![], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "", KemOffer::default())
+            .get_encrypted_secret(
+                "myapp",
+                1234567890,
+                "pubkey_hex",
+                "sig_hex",
+                "",
+                KemOffer::default(),
+                1,
+            )
             .await;
 
         assert!(result.is_err());
@@ -261,7 +383,23 @@ struct KmsRequest<'a> {
     kem_pubkey: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     kem_signature: &'a str,
+    /// Which key: 1, the BLS master's alone, or 2, the BLS master's and K's together (0g-kms
+    /// with version-2 keys). Omitted for 1, so such a request is byte-identical to the older
+    /// format. A KMS that predates it ignores it and answers 1, which the response says.
+    #[serde(skip_serializing_if = "is_version_1")]
+    version: u32,
 }
+
+fn is_version_1(v: &u32) -> bool {
+    *v == 1
+}
+
+/// What a version-2 key is sealed as, instead of `hybrid_kem::CONTEXT_KMS_APP_KEY`; must match
+/// 0g-kms `kmaster::CONTEXT_KMS_APP_KEY_V2`. The request's version is in no signature and the
+/// response's is in the clear, so this is what shows an answer really is version 2: a version-1
+/// key passed off as one by someone on the path was sealed under the other context and does not
+/// open. Kept out of `hybrid_kem`, which stays byte-identical to the KMS's copy.
+pub const CONTEXT_KMS_APP_KEY_V2: &[u8] = b"0g-kms/app-key/v2";
 
 /// An ML-KEM key a key request offers to have its answer encrypted to (hybrid with the
 /// secp256k1 key), and the request key's signature over [`kem_offer_message`].
@@ -283,7 +421,10 @@ pub fn kem_offer_message(timestamp: i64, kem_public_key: &[u8]) -> String {
 
 #[derive(Deserialize)]
 struct KmsResponse {
-    encrypted_secret: String, // hex-encoded ECIES ciphertext
+    encrypted_secret: String, // hex-encoded ciphertext, hybrid or ECIES
+    /// The key's version; absent from a KMS that predates versions, whose keys are all 1.
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 #[cfg(test)]
@@ -789,13 +930,22 @@ impl KmsClient {
         signature_hex: &str,
         material: &str,
         kem: KemOffer<'_>,
+        key_version: u32,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(self.onchain_wait_ms);
         let mut delay = std::time::Duration::from_secs(5);
         loop {
             match self
-                .get_encrypted_secret_once(app_id, timestamp, pubkey_hex, signature_hex, material, kem)
+                .get_encrypted_secret_once(
+                    app_id,
+                    timestamp,
+                    pubkey_hex,
+                    signature_hex,
+                    material,
+                    kem,
+                    key_version,
+                )
                 .await
             {
                 Ok(v) => return Ok(v),
@@ -843,6 +993,7 @@ impl KmsClient {
         signature_hex: &str,
         material: &str,
         kem: KemOffer<'_>,
+        key_version: u32,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
         let req = KmsRequest {
             app_id,
@@ -852,6 +1003,7 @@ impl KmsClient {
             material,
             kem_pubkey: kem.public_key_hex,
             kem_signature: kem.signature_hex,
+            version: key_version,
         };
 
         let mut last_err = anyhow!("no KMS nodes configured");
@@ -881,6 +1033,20 @@ impl KmsClient {
                             .json()
                             .await
                             .map_err(|e| anyhow!("KMS {} invalid response: {}", url, e))?;
+                        // A node that predates versions answers version 1 whatever was asked:
+                        // in a cluster part-way through an upgrade, another node may not.
+                        let answered = body.version.unwrap_or(1);
+                        if answered != key_version {
+                            last_err = anyhow!(
+                                "KMS {} answered a version-{} key to a request for version {} \
+                                 (it predates version-2 keys)",
+                                url,
+                                answered,
+                                key_version
+                            );
+                            tracing::warn!(url = %url, answered, key_version, "KMS answered another key version, skipping node");
+                            break;
+                        }
                         let bytes = hex::decode(body.encrypted_secret.trim_start_matches("0x"))
                             .map_err(|e| anyhow!("KMS {} invalid hex: {}", url, e))?;
                         // Pinned only means anything over TLS: to a plain-http node the same

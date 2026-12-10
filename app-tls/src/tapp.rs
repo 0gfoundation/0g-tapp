@@ -151,6 +151,7 @@ impl Tapp for SocketTapp {
             .get_secret_resource(GetSecretResourceRequest {
                 app_id: app_id.to_string(),
                 material: material.to_string(),
+                key_version: 0, // version 1, as always
             })
             .await
             .map_err(status)?

@@ -7,14 +7,25 @@
 //! same key on demand, which is what lets data survive reboots (where the RAM
 //! rootfs — and the mount point with it — is wiped) and move between hosts.
 //!
-//! Nothing here ever closes a volume. The key lives in the kernel while the CVM
+//! Nothing here closes a volume in use. The key lives in the kernel while the CVM
 //! runs, and CVM memory is TEE-protected, so an open volume leaks nothing that a
 //! closed one wouldn't; a reboot clears the kernel and locks everything at once.
 //! Keeping volumes open is also what makes every step below idempotent — a
 //! crashed tapp-server restarting into already-open volumes just reuses them.
+//! The one volume closed is a version-1 volume once its data is on version 2.
+//!
+//! **Key versions.** A volume is keyed by a version-1 KMS key (the KMS's BLS master alone,
+//! which a quantum computer could recompute from the master's public key) or, once the KMS
+//! cluster offers them, a version-2 key (the BLS master and the KMS's symmetric master K
+//! together). A new volume is version 2 whenever the KMS can give that key. An existing
+//! version-1 volume is moved at the app's next start: its files are copied into a fresh
+//! version-2 volume, with a new LUKS volume key, and the old image is deleted (see
+//! [`ensure_encrypted`]). Re-keying the version-1 LUKS header alone would not do: the data
+//! stays encrypted under the volume key that header wraps, and the old header opens it.
+//! A volume on version 2 never goes back.
 
 use crate::error::{DockerError, TappResult};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -40,6 +51,51 @@ const VOLUME_DIR: &str = "/var/lib/tapp/disk/tapp/volumes";
 fn image_path(app_id: &str) -> PathBuf {
     PathBuf::from(VOLUME_DIR).join(format!("{app_id}.img"))
 }
+
+/// One generation of an app's encrypted volume: the KMS key version it is keyed by, its image
+/// and its device-mapper name. app_id is [A-Za-z0-9_-] (no dots), so `<id>.img`,
+/// `<id>.v2.img`, `<id>.v2.migrating.img` and `<id>.scratch.img` never name each other; and
+/// the mapper prefixes differ at their ninth character (`tapp-fde-`, `tapp-fde2-`,
+/// `tapp-fdemig-`), so no app's name for one is another app's name for another.
+struct Generation {
+    version: u32,
+    img: PathBuf,
+    mapper: String,
+}
+
+fn generation(app_id: &str, version: u32) -> Generation {
+    match version {
+        2 => Generation {
+            version,
+            img: PathBuf::from(VOLUME_DIR).join(format!("{app_id}.v2.img")),
+            mapper: format!("tapp-fde2-{app_id}"),
+        },
+        _ => Generation {
+            version: 1,
+            img: image_path(app_id),
+            mapper: mapper_name(app_id),
+        },
+    }
+}
+
+/// Where a version-2 volume is built while a version-1 volume is copied into it, and the name
+/// it is opened under meanwhile. Renamed to the version-2 image only once the copy is complete
+/// and on disk, so a version-2 image is never a half-copied one.
+fn migration_image_path(app_id: &str) -> PathBuf {
+    PathBuf::from(VOLUME_DIR).join(format!("{app_id}.v2.migrating.img"))
+}
+
+fn migration_mapper(app_id: &str) -> String {
+    format!("tapp-fdemig-{app_id}")
+}
+
+/// Where the two volumes are mounted while one is copied into the other: on /run (tmpfs), so a
+/// reboot leaves nothing mounted there.
+const MIGRATE_DIR: &str = "/run/tapp/migrate";
+
+/// Free space a migration needs beyond what the old volume holds: the new filesystem's own
+/// journal (up to 1 GiB on a large disk) and LUKS header, with room to spare.
+const MIGRATION_HEADROOM: u64 = 1536 << 20;
 
 /// Where plain-mode data directories live: persistent, unencrypted — the disk
 /// holder can read them, which is exactly what `data: plain` consents to.
@@ -210,6 +266,26 @@ fn is_mount_point(dir: &std::path::Path) -> bool {
     std::fs::metadata(parent).map(|p| p.dev() != md.dev()).unwrap_or(false)
 }
 
+/// Bytes in use on the filesystem at `path`, and bytes free to an unprivileged writer.
+fn fs_usage(path: &Path) -> TappResult<(u64, u64)> {
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|e| err(format!("bad statvfs path: {e}")))?;
+    // SAFETY: as in nix_statvfs.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(err(format!(
+            "statvfs({}) failed: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        ))
+        .into());
+    }
+    let frsize = stat.f_frsize as u64;
+    let used = (stat.f_blocks as u64).saturating_sub(stat.f_bfree as u64) * frsize;
+    Ok((used, stat.f_bavail as u64 * frsize))
+}
+
 fn nix_statvfs(path: &str) -> TappResult<u64> {
     // SAFETY: statvfs writes into the zeroed buffer on success and we check the
     // return code before reading it.
@@ -227,15 +303,409 @@ fn nix_statvfs(path: &str) -> TappResult<u64> {
     Ok(stat.f_blocks as u64 * stat.f_frsize as u64)
 }
 
-/// Open (creating if necessary) the app's encrypted volume and mount it at
-/// `<app_dir>/data`. Every step checks state before acting, so a partial failure
-/// (crash between format and mkfs, an already-mounted leftover from a previous
+/// Attach `img` to a loop device and name it. Explicitly rather than letting cryptsetup
+/// auto-attach: auto-attach needs the autoclear flag and fails in containers (where our e2e
+/// runs), while an explicit attach works in both. `losetup -j` first, so a crash-leftover
+/// attachment is reused, not doubled.
+async fn loop_device(img: &Path) -> TappResult<String> {
+    let img_str = img.to_string_lossy().to_string();
+    let existing = run("losetup", &["-j", &img_str], None).await?;
+    let existing = String::from_utf8_lossy(&existing);
+    Ok(match existing.split(':').next().filter(|s| !s.is_empty()) {
+        Some(dev) => dev.trim().to_string(),
+        None => {
+            let out = run("losetup", &["--find", "--show", &img_str], None).await?;
+            String::from_utf8_lossy(&out).trim().to_string()
+        }
+    })
+}
+
+/// Detach every loop device `img` is attached to.
+async fn detach_all(img: &Path) -> TappResult<()> {
+    let img_str = img.to_string_lossy().to_string();
+    let attached = run("losetup", &["-j", &img_str], None).await?;
+    for line in String::from_utf8_lossy(&attached).lines() {
+        if let Some(dev) = line.split(':').next().filter(|d| !d.is_empty()) {
+            run("losetup", &["-d", dev.trim()], None).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `img` exists and holds a LUKS header.
+async fn is_luks(img: &Path) -> TappResult<bool> {
+    if !img.exists() {
+        return Ok(false);
+    }
+    let loop_dev = loop_device(img).await?;
+    Ok(quiet_success("cryptsetup", &["isLuks", &loop_dev]).await)
+}
+
+/// Open an existing LUKS image under `mapper` (if not open already) and return the mapper
+/// device. Never formats: what it opens is data.
+async fn open_existing(img: &Path, mapper: &str, key: &[u8]) -> TappResult<String> {
+    let mapper_dev = PathBuf::from("/dev/mapper").join(mapper);
+    if !mapper_dev.exists() {
+        let loop_dev = loop_device(img).await?;
+        run(
+            "cryptsetup",
+            &["open", "--key-file", "-", &loop_dev, mapper],
+            Some(hex::encode(key).as_bytes()),
+        )
+        .await?;
+    }
+    Ok(mapper_dev.to_string_lossy().to_string())
+}
+
+async fn close_mapper(mapper: &str) -> TappResult<()> {
+    if PathBuf::from("/dev/mapper").join(mapper).exists() {
+        run("cryptsetup", &["close", mapper], None).await?;
+    }
+    Ok(())
+}
+
+async fn unmount_if_mounted(dir: &Path) -> TappResult<()> {
+    let dir_str = dir.to_string_lossy().to_string();
+    if quiet_success("mountpoint", &["-q", &dir_str]).await {
+        run("umount", &[&dir_str], None).await?;
+    }
+    Ok(())
+}
+
+/// Close, detach and delete a generation's image.
+async fn remove_generation(g: &Generation) -> TappResult<()> {
+    close_mapper(&g.mapper).await?;
+    detach_all(&g.img).await?;
+    if g.img.exists() {
+        tokio::fs::remove_file(&g.img)
+            .await
+            .map_err(|e| err(format!("failed to remove {}: {e}", g.img.display())))?;
+    }
+    Ok(())
+}
+
+/// Fetches, and measures, an app's volume key of a version (1 or 2): built by the RPC layer,
+/// which holds the KMS client. See [`super::VolumeKeys`].
+async fn volume_key(keys: &super::VolumeKeys, version: u32) -> TappResult<Vec<u8>> {
+    keys(version).await.map_err(|e| {
+        DockerError::ContainerOperationFailed {
+            operation: "fde_volume_key".to_string(),
+            reason: format!(
+                "KMS refused the volume key (version {version}): {e} — the app's data volume \
+                 cannot be opened. Is this node registered on-chain for the app \
+                 (start-app --register-onchain)? Apps that must start without the KMS can \
+                 declare x-tapp.data: plain|ram|scratch."
+            ),
+        }
+        .into()
+    })
+}
+
+/// What to do with an app's encrypted volume, from what is on disk and whether the KMS gave a
+/// version-2 key. A pure function, so the rule that matters — a volume on version 2 never
+/// goes back to version 1 — is checked without root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    /// Open the version-2 volume; a failure to get its key fails the start.
+    OpenV2,
+    /// Copy the version-1 volume into a new version-2 volume, then open that.
+    Migrate,
+    /// Open (or create) the version-1 volume: the KMS gave no version-2 key.
+    UseV1,
+    /// No volume yet: create one on version 2.
+    CreateV2,
+}
+
+fn plan(v1_luks: bool, v2_luks: bool, have_key2: bool) -> Plan {
+    match (v2_luks, v1_luks, have_key2) {
+        (true, _, _) => Plan::OpenV2,
+        (false, true, true) => Plan::Migrate,
+        (false, false, true) => Plan::CreateV2,
+        (false, _, false) => Plan::UseV1,
+    }
+}
+
+/// Which generation the volume mounted at `mount_point` is.
+async fn mounted_version(app_id: &str, mount_point: &str) -> u32 {
+    let v2 = PathBuf::from("/dev/mapper").join(generation(app_id, 2).mapper);
+    let source = run(
+        "findmnt",
+        &["-n", "-o", "SOURCE", "--mountpoint", mount_point],
+        None,
+    )
+    .await
+    .ok()
+    .map(|out| String::from_utf8_lossy(&out).trim().to_string());
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    };
+    match source {
+        Some(src) if !src.is_empty() => {
+            if same(Path::new(&src), &v2) {
+                2
+            } else {
+                1
+            }
+        }
+        // No findmnt answer: the version-2 mapper is open only once that volume is the app's.
+        _ => {
+            if v2.exists() {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Open (creating if necessary) the app's encrypted volume and mount it at `<app_dir>/data`,
+/// on version 2 whenever the KMS gives that key: a version-1 volume is moved to version 2
+/// first (see the module doc). Every step checks state before acting, so a partial failure
+/// (a crash between format and mkfs, or mid-copy, an already-mounted leftover from a previous
 /// tapp-server process) is repaired on the next call rather than wedging the app.
+///
+/// Each key taken is asked for through `keys`, which measures it: a moving app's evidence
+/// names both keys of `fde`, one under each commitment scheme.
+pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappResult<()> {
+    let mount_point = super::manager::DockerComposeManager::get_app_dir(app_id).join("data");
+    let mount_point_str = mount_point.to_string_lossy().to_string();
+
+    // A tapp-server restarted under a running app: leave the volume as it is (its files may be
+    // open), but still ask for its key, which is what admits the start.
+    if quiet_success("mountpoint", &["-q", &mount_point_str]).await {
+        let version = mounted_version(app_id, &mount_point_str).await;
+        volume_key(keys, version).await?;
+        info!(app_id, version, "encrypted volume already mounted");
+        return Ok(());
+    }
+
+    require_data_disk()?;
+    tokio::fs::create_dir_all(VOLUME_DIR)
+        .await
+        .map_err(|e| err(format!("failed to create {VOLUME_DIR}: {e}")))?;
+    let v1 = generation(app_id, 1);
+    let v2 = generation(app_id, 2);
+
+    // An interrupted move left a half-built volume: it is never the data, only the attempt.
+    let can_migrate = match discard_migration(app_id).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(app_id, error = %e, "cannot clear an interrupted move to a version-2 volume; not moving it this start");
+            false
+        }
+    };
+
+    let v2_luks = is_luks(&v2.img).await?;
+    if v2_luks {
+        let key2 = volume_key(keys, 2).await?;
+        ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await?;
+        if v1.img.exists() {
+            // A move that stopped after the version-2 volume was complete.
+            retire_v1(app_id, &v1).await;
+        }
+        return Ok(());
+    }
+    if v2.img.exists() {
+        // A version-2 image with no LUKS header: a new volume whose format was interrupted
+        // (holding nothing yet), or not ours. Either way, nothing to keep.
+        tracing::warn!(app_id, img = %v2.img.display(), "removing a version-2 image that is not a LUKS volume");
+        remove_generation(&v2).await?;
+    }
+
+    let v1_luks = is_luks(&v1.img).await?;
+    let key2 = match volume_key(keys, 2).await {
+        Ok(key) => Some(key),
+        Err(e) => {
+            tracing::warn!(
+                app_id,
+                error = %e,
+                "no version-2 volume key from the KMS (a cluster without version-2 keys yet, \
+                 or not reachable now): the volume stays on version 1, which a quantum \
+                 computer could open. A later start moves it."
+            );
+            None
+        }
+    };
+    match plan(v1_luks, false, key2.is_some()) {
+        Plan::Migrate if can_migrate => {
+            let key2 = key2.expect("planned with a version-2 key");
+            let key1 = volume_key(keys, 1).await?;
+            match migrate(app_id, &v1, &v2, &key1, &key2).await {
+                Ok(()) => {
+                    ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await?;
+                    retire_v1(app_id, &v1).await;
+                    info!(app_id, "encrypted volume moved to a version-2 key");
+                    Ok(())
+                }
+                Err(e) => {
+                    tracing::warn!(app_id, error = %e, "could not move the volume to a version-2 key; staying on version 1 this start");
+                    if let Err(e) = discard_migration(app_id).await {
+                        tracing::warn!(app_id, error = %e, "cannot clear the failed move");
+                    }
+                    ensure_luks(app_id, &v1.img, &v1.mapper, &key1).await
+                }
+            }
+        }
+        Plan::Migrate | Plan::UseV1 => {
+            let key1 = volume_key(keys, 1).await?;
+            ensure_luks(app_id, &v1.img, &v1.mapper, &key1).await
+        }
+        Plan::CreateV2 => {
+            if v1.img.exists() {
+                // A version-1 image with no LUKS header: an interrupted creation, holding
+                // nothing. The new volume is made on version 2 instead.
+                remove_generation(&v1).await?;
+            }
+            let key2 = key2.expect("planned with a version-2 key");
+            ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await
+        }
+        Plan::OpenV2 => unreachable!("handled above"),
+    }
+}
+
+/// Copy the version-1 volume into a fresh version-2 volume: a new image, LUKS-formatted under
+/// the version-2 key, so a new LUKS volume key too. Renamed into place only when complete.
+/// On error the caller discards what was built ([`discard_migration`]); the version-1 volume
+/// is only read.
+async fn migrate(
+    app_id: &str,
+    v1: &Generation,
+    v2: &Generation,
+    key1: &[u8],
+    key2: &[u8],
+) -> TappResult<()> {
+    let work = PathBuf::from(MIGRATE_DIR).join(app_id);
+    let from = work.join("from");
+    let to = work.join("to");
+    for dir in [&from, &to] {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| err(format!("failed to create {}: {e}", dir.display())))?;
+    }
+    let (from_str, to_str) = (
+        from.to_string_lossy().to_string(),
+        to.to_string_lossy().to_string(),
+    );
+    info!(app_id, "moving the encrypted volume to a version-2 key");
+
+    let source = open_existing(&v1.img, &v1.mapper, key1).await?;
+    run("mount", &["-o", "ro", &source, &from_str], None).await?;
+
+    let (used, _) = fs_usage(&from)?;
+    let (_, free) = fs_usage(Path::new(DATA_DISK))?;
+    let need = used + used / 10 + MIGRATION_HEADROOM;
+    if free < need {
+        return Err(err(format!(
+            "not enough free space on the data disk to copy the volume: it holds {used} bytes, \
+             {need} needed, {free} free"
+        ))
+        .into());
+    }
+
+    let tmp = migration_image_path(app_id);
+    let tmp_str = tmp.to_string_lossy().to_string();
+    let file =
+        std::fs::File::create(&tmp).map_err(|e| err(format!("failed to create {tmp_str}: {e}")))?;
+    file.set_len(nominal_size()?)
+        .map_err(|e| err(format!("failed to size {tmp_str}: {e}")))?;
+    drop(file);
+    let loop_dev = loop_device(&tmp).await?;
+    let key2_hex = hex::encode(key2);
+    run(
+        "cryptsetup",
+        &[
+            "luksFormat",
+            "--type",
+            "luks2",
+            "--batch-mode",
+            "--key-file",
+            "-",
+            &loop_dev,
+        ],
+        Some(key2_hex.as_bytes()),
+    )
+    .await?;
+    let mig = migration_mapper(app_id);
+    run(
+        "cryptsetup",
+        &["open", "--key-file", "-", &loop_dev, &mig],
+        Some(key2_hex.as_bytes()),
+    )
+    .await?;
+    let mig_dev = format!("/dev/mapper/{mig}");
+    run("mkfs.ext4", &["-q", &mig_dev], None).await?;
+    run("mount", &[&mig_dev, &to_str], None).await?;
+
+    // Everything, as it is: owners, modes, times, links, xattrs; holes stay holes.
+    run(
+        "cp",
+        &[
+            "-a",
+            "--sparse=always",
+            &format!("{from_str}/."),
+            &format!("{to_str}/"),
+        ],
+        None,
+    )
+    .await?;
+    run("sync", &["-f", &to_str], None).await?;
+
+    run("umount", &[&to_str], None).await?;
+    run("umount", &[&from_str], None).await?;
+    close_mapper(&mig).await?;
+    detach_all(&tmp).await?;
+
+    // The one step that makes it version 2, after the copy is on disk.
+    tokio::fs::rename(&tmp, &v2.img)
+        .await
+        .map_err(|e| err(format!("failed to rename {tmp_str} into place: {e}")))?;
+    std::fs::File::open(VOLUME_DIR)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| err(format!("failed to sync {VOLUME_DIR}: {e}")))?;
+    Ok(())
+}
+
+/// Undo whatever an interrupted or failed move left: its mounts, the half-built volume's
+/// mapping, loop device and image. The version-1 volume itself is left alone.
+async fn discard_migration(app_id: &str) -> TappResult<()> {
+    let work = PathBuf::from(MIGRATE_DIR).join(app_id);
+    unmount_if_mounted(&work.join("to")).await?;
+    unmount_if_mounted(&work.join("from")).await?;
+    close_mapper(&migration_mapper(app_id)).await?;
+    let tmp = migration_image_path(app_id);
+    if tmp.exists() {
+        detach_all(&tmp).await?;
+        tokio::fs::remove_file(&tmp)
+            .await
+            .map_err(|e| err(format!("failed to remove {}: {e}", tmp.display())))?;
+        tracing::warn!(app_id, "discarded an unfinished move to a version-2 volume");
+    }
+    Ok(())
+}
+
+/// Delete the version-1 volume once its data is on version 2 and that is mounted. Best effort:
+/// what fails is logged and tried again at the next start, which finds both images.
+async fn retire_v1(app_id: &str, v1: &Generation) {
+    match remove_generation(v1).await {
+        Ok(()) => info!(app_id, "version-1 volume deleted"),
+        Err(e) => tracing::warn!(
+            app_id,
+            error = %e,
+            "the version-1 volume could not be deleted yet; the next start tries again"
+        ),
+    }
+}
+
+/// Open (creating if necessary) a version-1 volume under `key` and mount it at
+/// `<app_dir>/data`: what [`ensure_encrypted`] does with no version-2 key. Kept for the
+/// end-to-end test of the version-1 lifecycle.
+#[cfg(test)]
 pub async fn ensure_mounted(app_id: &str, key: &[u8]) -> TappResult<()> {
     ensure_luks(app_id, &image_path(app_id), &mapper_name(app_id), key).await
 }
 
-async fn ensure_luks(app_id: &str, img: &PathBuf, mapper: &str, key: &[u8]) -> TappResult<()> {
+async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> TappResult<()> {
     let mount_point = super::manager::DockerComposeManager::get_app_dir(app_id).join("data");
     tokio::fs::create_dir_all(&mount_point)
         .await
@@ -255,26 +725,14 @@ async fn ensure_luks(app_id: &str, img: &PathBuf, mapper: &str, key: &[u8]) -> T
 
     if !img.exists() {
         let size = nominal_size()?;
-        let file = std::fs::File::create(&img)
+        let file = std::fs::File::create(img)
             .map_err(|e| err(format!("failed to create {img_str}: {e}")))?;
         file.set_len(size)
             .map_err(|e| err(format!("failed to size {img_str}: {e}")))?;
         info!(app_id, size, "created sparse volume image");
     }
 
-    // Attach the image to a loop device explicitly rather than letting
-    // cryptsetup auto-attach: auto-attach needs the autoclear flag and fails in
-    // containers (where our e2e runs), while an explicit attach works in both.
-    // `losetup -j` first, so a crash-leftover attachment is reused, not doubled.
-    let existing = run("losetup", &["-j", &img_str], None).await?;
-    let existing = String::from_utf8_lossy(&existing);
-    let loop_dev = match existing.split(':').next().filter(|s| !s.is_empty()) {
-        Some(dev) => dev.trim().to_string(),
-        None => {
-            let out = run("losetup", &["--find", "--show", &img_str], None).await?;
-            String::from_utf8_lossy(&out).trim().to_string()
-        }
-    };
+    let loop_dev = loop_device(img).await?;
 
     // The key is passed on stdin as hex so it never touches a file or argv.
     // Hex (not raw) so the passphrase can't contain bytes cryptsetup treats
@@ -341,17 +799,8 @@ pub async fn ensure_scratch(app_id: &str, key: &[u8]) -> TappResult<()> {
     // key test.
     let mapper_open = PathBuf::from("/dev/mapper").join(&mapper).exists();
     if !mapper_open && img.exists() {
-        let img_str = img.to_string_lossy().to_string();
         // Reuse a crash-leftover attachment, as ensure_luks does.
-        let existing = run("losetup", &["-j", &img_str], None).await?;
-        let existing = String::from_utf8_lossy(&existing);
-        let loop_dev = match existing.split(':').next().filter(|s| !s.is_empty()) {
-            Some(dev) => dev.trim().to_string(),
-            None => {
-                let out = run("losetup", &["--find", "--show", &img_str], None).await?;
-                String::from_utf8_lossy(&out).trim().to_string()
-            }
-        };
+        let loop_dev = loop_device(&img).await?;
         let key_hex = hex::encode(key);
         let is_luks = quiet_success("cryptsetup", &["isLuks", &loop_dev]).await;
         let stale = if !is_luks {
@@ -687,6 +1136,169 @@ mod tests {
             .expect("new key must wipe and recreate, not fail");
         assert!(!probe.exists(), "old boot's scratch data must be gone");
         std::fs::write(&probe, "new boot").expect("recreated volume must be writable");
+    }
+
+    #[test]
+    fn a_volume_on_version_2_never_goes_back_and_one_on_version_1_moves_when_it_can() {
+        // (v1 is LUKS, v2 is LUKS, the KMS gave a version-2 key)
+        for v1 in [false, true] {
+            for key2 in [false, true] {
+                // Whatever else: a version-2 volume is opened as one, and without its key the
+                // start fails rather than falling back to the version-1 image.
+                assert_eq!(plan(v1, true, key2), Plan::OpenV2);
+            }
+        }
+        assert_eq!(plan(true, false, true), Plan::Migrate);
+        assert_eq!(plan(true, false, false), Plan::UseV1);
+        assert_eq!(plan(false, false, true), Plan::CreateV2);
+        assert_eq!(plan(false, false, false), Plan::UseV1);
+    }
+
+    #[test]
+    fn generations_never_share_an_image_or_a_mapper_across_apps() {
+        // app ids are [A-Za-z0-9_-]: ones that look like another's suffixes.
+        let ids = ["a", "v2-a", "2-a", "mig-a", "a.v2", "scratch-a", "fde-a"];
+        let mut names = std::collections::HashSet::new();
+        for id in ids {
+            if id.contains('.') {
+                continue; // not a valid app id
+            }
+            for g in [generation(id, 1), generation(id, 2)] {
+                assert!(names.insert(g.img.to_string_lossy().to_string()));
+                assert!(names.insert(g.mapper.clone()));
+            }
+            assert!(names.insert(migration_image_path(id).to_string_lossy().to_string()));
+            assert!(names.insert(migration_mapper(id)));
+            assert!(names.insert(scratch_image_path(id).to_string_lossy().to_string()));
+            assert!(names.insert(scratch_mapper_name(id)));
+        }
+        assert_eq!(
+            generation("x", 1).mapper,
+            mapper_name("x"),
+            "version 1 keeps its names"
+        );
+        assert_eq!(generation("x", 1).img, image_path("x"));
+    }
+
+    fn keys_from(v1: Vec<u8>, v2: Option<Vec<u8>>) -> crate::boot::VolumeKeys {
+        Box::new(move |version| {
+            let key = match version {
+                1 => Ok(v1.clone()),
+                _ => v2
+                    .clone()
+                    .ok_or_else(|| "this KMS holds no K yet".to_string()),
+            };
+            Box::pin(async move { key })
+        })
+    }
+
+    async fn reboot(app_id: &str) {
+        let data_dir = crate::boot::manager::DockerComposeManager::get_app_dir(app_id).join("data");
+        // Must succeed: a volume still mounted is, rightly, left where it is by the next start.
+        unmount_if_mounted(&data_dir)
+            .await
+            .expect("unmount (a file left open?)");
+        for version in [1, 2] {
+            let g = generation(app_id, version);
+            let _ = close_mapper(&g.mapper).await;
+            let _ = detach_all(&g.img).await;
+        }
+    }
+
+    /// A version-1 volume moves to version 2 at the first start whose KMS gives that key, with
+    /// its files as they were, and never goes back. Root, cryptsetup and a data disk, as above:
+    ///
+    ///   cargo test --lib -- --ignored boot::volume
+    #[tokio::test]
+    #[ignore]
+    async fn a_version_1_volume_moves_to_version_2_and_stays() {
+        // The move logs why it falls back rather than failing; show that here.
+        let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+        let app_id = "fde-move-e2e-test";
+        let (k1, k2) = (
+            b"version-1 key of the e2e test ...".to_vec(),
+            b"version-2 key of the e2e test ...".to_vec(),
+        );
+        let data_dir = crate::boot::manager::DockerComposeManager::get_app_dir(app_id).join("data");
+        reboot(app_id).await;
+        for g in [generation(app_id, 1), generation(app_id, 2)] {
+            let _ = std::fs::remove_file(&g.img);
+        }
+
+        // A KMS without version-2 keys: the volume is made on version 1.
+        ensure_encrypted(app_id, &keys_from(k1.clone(), None))
+            .await
+            .expect("v1 volume");
+        assert!(generation(app_id, 1).img.exists() && !generation(app_id, 2).img.exists());
+        std::fs::create_dir_all(data_dir.join("sub")).unwrap();
+        std::fs::write(data_dir.join("sub/probe.txt"), "moves").unwrap();
+        std::os::unix::fs::symlink("sub/probe.txt", data_dir.join("link")).unwrap();
+        std::fs::File::create(data_dir.join("sparse"))
+            .unwrap()
+            .set_len(1 << 30) // 1 GiB of hole
+            .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data_dir.join("sub"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        reboot(app_id).await;
+
+        // A leftover of an interrupted earlier move is discarded, not mistaken for data.
+        std::fs::write(migration_image_path(app_id), b"half a copy").unwrap();
+
+        // The KMS now gives version 2: moved, files and their kind intact, version 1 gone.
+        ensure_encrypted(app_id, &keys_from(k1.clone(), Some(k2.clone())))
+            .await
+            .expect("move");
+        assert_eq!(
+            mounted_version(app_id, &data_dir.to_string_lossy()).await,
+            2,
+            "moved, not fallen back"
+        );
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("sub/probe.txt")).unwrap(),
+            "moves"
+        );
+        assert_eq!(
+            std::fs::read_link(data_dir.join("link")).unwrap(),
+            PathBuf::from("sub/probe.txt")
+        );
+        assert_eq!(
+            std::fs::metadata(data_dir.join("sub"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        use std::os::unix::fs::MetadataExt;
+        let sp = std::fs::metadata(data_dir.join("sparse")).unwrap();
+        assert_eq!(sp.len(), 1 << 30);
+        assert!(sp.blocks() * 512 < 1 << 20, "the hole stayed a hole");
+        assert!(
+            !generation(app_id, 1).img.exists(),
+            "the version-1 image is deleted"
+        );
+        assert!(!migration_image_path(app_id).exists());
+        assert_eq!(
+            mounted_version(app_id, &data_dir.to_string_lossy()).await,
+            2
+        );
+        reboot(app_id).await;
+
+        // On version 2 now: no version-2 key fails the start; the version-1 key opens nothing.
+        assert!(ensure_encrypted(app_id, &keys_from(k1.clone(), None))
+            .await
+            .is_err());
+        ensure_encrypted(app_id, &keys_from(k1, Some(k2)))
+            .await
+            .expect("reopen v2");
+        assert_eq!(
+            std::fs::read_to_string(data_dir.join("sub/probe.txt")).unwrap(),
+            "moves"
+        );
+
+        reboot(app_id).await;
+        let _ = std::fs::remove_file(generation(app_id, 2).img);
     }
 
     /// Persistent data is refused anywhere but a mounted data disk: a directory that merely

@@ -5,7 +5,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// A commitment to a version-1 KMS key: the one the KMS derives from its BLS master alone.
 pub const COMMITMENT_SCHEME: &str = "poseidon-bn254-4-v1";
+/// A commitment to a version-2 KMS key (0g-kms `/app-key` `version: 2`): the one derived from
+/// the BLS master and the KMS's symmetric master K together. The same Poseidon relation under
+/// its own context tag (`kms::commitment_for`), so the two keys of one material are two
+/// commitments, and neither can stand for the other.
+pub const COMMITMENT_SCHEME_V2: &str = "poseidon-bn254-4-v2";
+
+/// The commitment scheme for a KMS key version, `None` for a version there is none for.
+pub fn commitment_scheme(key_version: u32) -> Option<&'static str> {
+    match key_version {
+        1 => Some(COMMITMENT_SCHEME),
+        2 => Some(COMMITMENT_SCHEME_V2),
+        _ => None,
+    }
+}
 pub const APP_SIGNER_MATERIAL: &str = "70726f7669646572";
 pub const TLS_MATERIAL: &str = "746c73";
 pub const RAW_SCALAR: &str = "raw-scalar-v1";
@@ -20,8 +35,12 @@ pub struct KeyCommitment {
     pub scheme: String,
 }
 impl KeyCommitment {
+    /// The version of the KMS key this commits to, named by its scheme.
+    pub fn key_version(&self) -> Option<u32> {
+        (1..=2).find(|v| commitment_scheme(*v) == Some(self.scheme.as_str()))
+    }
     pub fn problem(&self) -> Option<&'static str> {
-        if self.scheme != COMMITMENT_SCHEME {
+        if self.key_version().is_none() {
             return Some("unsupported commitment scheme");
         }
         if !canonical_hex(&self.material, None) || self.material.len() > 512 {

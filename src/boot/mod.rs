@@ -13,11 +13,16 @@ pub use measurement::{AppMeasurement, ComposeMeasurement, HashAlgorithm};
 pub type VolumeKeyFut =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>>;
 
+/// Fetches, and measures, the app's encrypted-volume key of a KMS key version (1 or 2), as
+/// the volume on disk needs it: one start can take both, while it moves a version-1 volume
+/// to version 2 (see `volume::ensure_encrypted`).
+pub type VolumeKeys = Box<dyn Fn(u32) -> VolumeKeyFut + Send + Sync>;
+
 /// How this start provides the app's `./data`, resolved by the RPC layer from
 /// the compose's declared `x-tapp.data` mode plus what the node can actually do.
 pub enum DataPlan {
     /// LUKS on the data disk, key from the KMS (mode `encrypted` on a KMS node).
-    Encrypted(VolumeKeyFut),
+    Encrypted(VolumeKeys),
     /// Plain persistent directory on the data disk (mode `plain`).
     Plain,
     /// LUKS on the data disk keyed from the app signer, wiped when unopenable (mode `scratch`).
@@ -424,23 +429,7 @@ enable_eventlog = true
         // files are staged and containers start. Strict on failure: starting the
         // app on the wrong storage would be a silent downgrade the owner cannot see.
         let provisioned = match data_plan {
-            DataPlan::Encrypted(key_fut) => {
-                async {
-                    let key = key_fut.await.map_err(|e| {
-                        TappError::from(DockerError::ContainerOperationFailed {
-                            operation: "fde_volume_key".to_string(),
-                            reason: format!(
-                                "KMS refused the volume key: {e} — the app's data volume \
-                             cannot be opened. Is this node registered on-chain for \
-                             the app (start-app --register-onchain)? Apps that must \
-                             start without the KMS can declare x-tapp.data: plain|ram|scratch."
-                            ),
-                        })
-                    })?;
-                    volume::ensure_mounted(&app_id, &key).await
-                }
-                .await
-            }
+            DataPlan::Encrypted(keys) => volume::ensure_encrypted(&app_id, &keys).await,
             DataPlan::Scratch(key_fut) => {
                 async {
                     let key = key_fut.await.map_err(|e| {

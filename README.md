@@ -130,6 +130,17 @@ the app re-derives the same key on demand, which is what lets data survive
 reboots (a reboot wipes the kernel's key and locks the volume) and move between
 hosts (copy the image file; the destination node derives the same key).
 
+With a KMS cluster that has version-2 keys (tapp-server ≥0.12.0;
+[docs/KMS.md](docs/KMS.md#version-2-keys)), the volume is keyed by the app's version-2 key,
+which a quantum computer cannot recompute from the KMS's public key: a new volume is made that
+way, and an existing one is **moved at the app's next start** — its files copied into a fresh
+volume under the new key (a new LUKS volume key as well), the old image deleted. The copy needs
+free space on the data disk for what the volume holds; without it, or without a version-2 key,
+the volume stays on version 1 with a warning and a later start tries again. Once on version 2
+it never goes back. The image is `<app_id>.v2.img` (version 1: `<app_id>.img`). A copy of the
+old image someone kept still opens with the old key: version 2 protects what is written from
+then on.
+
 Encryption is what keeps the host from **reading** the data or **forging** it. It does not make
 the volume tamper-evident, and it does not prove the volume is the **latest** state — a disk
 from last month decrypts today with the same key and passes every check. An app for which
@@ -266,7 +277,7 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 |---|---|
 | `app_id` | The exact app namespace covered by this runtime data (empty for the common node identity). |
 | `identities` | tapp-server ≥0.11.1: typed `node_signer`, `app_signer`, and `tls` public keys, their algorithm, encoding, derivation and source. KMS identities reference a commitment. See [APP_IDENTITY.md](docs/APP_IDENTITY.md). |
-| `key_commitments` | Algorithm-neutral `poseidon-bn254-4-v1` commitments to fetched KMS secrets, scoped to appId and decoded material. Each must occur in this app's replayed event log. No signing curve or address is inferred from a generic secret. |
+| `key_commitments` | Algorithm-neutral `poseidon-bn254-4-v1` commitments to fetched KMS secrets (`poseidon-bn254-4-v2` for a version-2 key, ≥0.12.0 — see [Key versions](#key-versions-post-quantum)), scoped to appId and decoded material, one per material and scheme. Each must occur in this app's replayed event log. No signing curve or address is inferred from a generic secret. |
 | `kms_keys` | Legacy address/public-key declarations. Read for compatibility; new generic KMS calls do not create these entries. |
 | `nonce` | Caller-supplied challenge, echoed back. A quote is self-authenticating but undated, so without a challenge a cached quote is indistinguishable from a fresh one. Pass `get-evidence --nonce <hex>` (≤64 bytes, must be random). |
 | `signer` | The Ethereum address derived inside the enclave — the identity `TappRegistry` records. Verifiers match it against the registered `signerAddress` to prove a signed message and the on-chain identity come from the same app on this TEE. |
@@ -1203,6 +1214,21 @@ grpcurl -unix -plaintext -import-path proto -proto tapp_service.proto \
 ```
 
 Absent/empty `material` derives purely from the `app_id` namespace — byte-identical to the pre-material request, so existing callers and older KMS nodes are unaffected.
+
+### Key versions (post-quantum)
+
+The KMS's master is a BLS12-381 scalar whose public key is public, so a quantum computer could derive it, and with it every key derived from it alone. A KMS cluster with **version-2 keys** holds a second, symmetric master beside it, with no public key, and a version-2 key needs both ([docs/KMS.md](docs/KMS.md#version-2-keys)). The two versions are different keys of the same `app_id` and `material`.
+
+`GetSecretResourceRequest.key_version` (tapp-server ≥0.12.0) picks one: `0`/`1` the version-1 key, as before; `2` the version-2 key, which fails when the KMS cluster has none yet. The response's `key_version` says which it is, and its commitment is under that version's scheme (`poseidon-bn254-4-v1` / `-v2`). An older tapp-server ignores the field and answers version 1, so check the response — `tapp_common::kms::get_secret_for` does.
+
+```bash
+grpcurl -unix -plaintext -import-path proto -proto tapp_service.proto \
+  -d '{"app_id": "my-app", "material": "deadbeef01", "key_version": 2}' \
+  /run/tapp/tapp.sock tapp_service.TappService/GetSecretResource
+tapp-cli -s /run/tapp/tapp.sock get-secret-resource --app-id my-app --material deadbeef01 --key-version 2
+```
+
+Nothing moves to version 2 by itself here: a key an app uses as an identity keeps its address only on version 1, and data it encrypted needs the version-1 key to read. An app moving its data takes both keys — decrypt with 1, encrypt with 2 — and its evidence then carries both commitments, which is allowed: one per material and scheme. Encrypted data volumes move by themselves (see [Where app data lives](#where-app-data-lives-encrypted-volumes)).
 
 ### A stable identity from the KMS
 

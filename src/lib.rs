@@ -305,7 +305,9 @@ async fn kms_keys_of_this_boot(
     (log, metadata)
 }
 
-/// Fetch a KMS-derived secret for `app_id` under the `material` namespace.
+/// Fetch a KMS-derived secret for `app_id` under the `material` namespace, in `key_version`:
+/// 1, from the KMS's BLS master alone, or 2, from the BLS master and its symmetric master K
+/// together (a different key of the same material).
 ///
 /// Shared by `GetSecretResource`, TLS key derivation and volume-key derivation, so
 /// all authenticate to KMS the same way — with the app's own signer — and none can
@@ -317,6 +319,7 @@ async fn kms_derive_with(
     app_key_service: &app_key::AppKeyService,
     app_id: &str,
     material: &str,
+    key_version: u32,
 ) -> Result<(Vec<u8>, kms_client::KmsAnswer), Status> {
     // The client is taken out of the lock, not used under it: a fetch can now wait minutes
     // for the KMS to see a registration, and a held read guard would block every claim and
@@ -388,30 +391,48 @@ async fn kms_derive_with(
                 public_key_hex: &kem_public_hex,
                 signature_hex: &kem_signature_hex,
             },
+            key_version,
         )
         .await
         .map_err(|e| Status::unavailable(format!("KMS request failed: {}", e)))?;
 
-    let secret = open_kms_answer(&private_key, &kem, &encrypted, kms.require_hybrid())?;
+    let secret = open_kms_answer(
+        &private_key,
+        &kem,
+        &encrypted,
+        kms.require_hybrid(),
+        key_version,
+    )?;
     Ok((secret, answer))
 }
 
 /// Decrypt what the KMS sent: hybrid from a KMS that speaks it, ECIES from one that predates
-/// it — unless `[kbs] require_hybrid`, so a downgrade cannot pass without notice.
+/// it — unless `[kbs] require_hybrid`, so a downgrade cannot pass without notice. A version-2
+/// key comes only hybrid, sealed under its own context: that is what proves its version, which
+/// is in no signature and in the clear in the response.
 fn open_kms_answer(
     private_key: &[u8],
     kem: &tapp_common::hybrid_kem::KemKeyPair,
     encrypted: &[u8],
     require_hybrid: bool,
+    key_version: u32,
 ) -> Result<Vec<u8>, Status> {
+    let context = if key_version == 2 {
+        kms_client::CONTEXT_KMS_APP_KEY_V2
+    } else {
+        tapp_common::hybrid_kem::CONTEXT_KMS_APP_KEY
+    };
     if tapp_common::hybrid_kem::is_hybrid(encrypted) {
-        return tapp_common::hybrid_kem::open(
-            private_key,
-            kem,
-            tapp_common::hybrid_kem::CONTEXT_KMS_APP_KEY,
-            encrypted,
-        )
-            .map_err(|e| Status::internal(format!("Failed to decrypt KMS secret: {}", e)));
+        return tapp_common::hybrid_kem::open(private_key, kem, context, encrypted).map_err(|e| {
+            Status::internal(format!(
+                "Failed to decrypt the version-{key_version} KMS secret: {e}"
+            ))
+        });
+    }
+    if key_version == 2 {
+        return Err(Status::internal(
+            "the KMS answered a version-2 key in ECIES alone, which the KMS never does: refused",
+        ));
     }
     if require_hybrid {
         return Err(Status::failed_precondition(
@@ -566,8 +587,16 @@ impl TappServiceImpl {
         &self,
         app_id: &str,
         material: &str,
+        key_version: u32,
     ) -> Result<(Vec<u8>, kms_client::KmsAnswer), Status> {
-        kms_derive_with(&self.kms_client, &self.app_key_service, app_id, material).await
+        kms_derive_with(
+            &self.kms_client,
+            &self.app_key_service,
+            app_id,
+            material,
+            key_version,
+        )
+        .await
     }
 
     /// The app's TLS identity, derived on first use and kept for the process lifetime.
@@ -639,7 +668,7 @@ impl TappServiceImpl {
             }
             config::TlsKeySource::Kms => {
                 let (secret, answer) = self
-                    .kms_derive(app_id, tls_cert::KMS_MATERIAL)
+                    .kms_derive(app_id, tls_cert::KMS_MATERIAL, 1)
                     .await
                     .map_err(|e| {
                         Status::failed_precondition(format!(
@@ -1110,34 +1139,49 @@ impl TappService for TappServiceImpl {
                         let measurements = self.measurement_service.clone();
                         let boot = self.boot_service.clone();
                         let metadata = self.key_metadata.clone();
-                        boot::DataPlan::Encrypted(Box::pin(async move {
-                            let (secret, answer) =
-                                kms_derive_with(&kms, &keys, &id, boot::volume::FDE_MATERIAL)
-                                    .await
-                                    .map_err(|e| e.message().to_string())?;
-                            let c = tapp_common::kms::commitment(
-                                &id,
-                                boot::volume::FDE_MATERIAL,
-                                &secret,
-                            )
-                            .map_err(|e| e.to_string())?;
-                            if !measure_secret_resource_with(
-                                measurements.as_ref(),
-                                boot.as_ref(),
-                                metadata.as_ref(),
-                                &id,
-                                &c.material,
-                                true,
-                                Some(&c),
-                                None,
-                                Some(&answer),
-                            )
-                            .await
-                            .recorded
-                            {
-                                return Err("cannot measure the KMS encrypted-volume key".into());
-                            }
-                            Ok(secret)
+                        // Asked for per version: the volume on disk decides which it needs, and
+                        // a move to version 2 takes both. Each key is measured like any other.
+                        boot::DataPlan::Encrypted(Box::new(move |version: u32| {
+                            let (kms, keys, id) = (kms.clone(), keys.clone(), id.clone());
+                            let (measurements, boot, metadata) =
+                                (measurements.clone(), boot.clone(), metadata.clone());
+                            Box::pin(async move {
+                                let (secret, answer) = kms_derive_with(
+                                    &kms,
+                                    &keys,
+                                    &id,
+                                    boot::volume::FDE_MATERIAL,
+                                    version,
+                                )
+                                .await
+                                .map_err(|e| e.message().to_string())?;
+                                let c = tapp_common::kms::commitment_for(
+                                    version,
+                                    &id,
+                                    boot::volume::FDE_MATERIAL,
+                                    &secret,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                if !measure_secret_resource_with(
+                                    measurements.as_ref(),
+                                    boot.as_ref(),
+                                    metadata.as_ref(),
+                                    &id,
+                                    &c.material,
+                                    true,
+                                    Some(&c),
+                                    None,
+                                    Some(&answer),
+                                )
+                                .await
+                                .recorded
+                                {
+                                    return Err(
+                                        "cannot measure the KMS encrypted-volume key".into()
+                                    );
+                                }
+                                Ok(secret)
+                            }) as boot::VolumeKeyFut
                         }))
                     } else {
                         boot::DataPlan::RamDowngraded
@@ -1344,7 +1388,7 @@ impl TappService for TappServiceImpl {
             .app_signers
             .get_or_try_init(&req.app_id, || async {
                 let (secret, answer) = self
-                    .kms_derive(&req.app_id, identity::APP_SIGNER_MATERIAL)
+                    .kms_derive(&req.app_id, identity::APP_SIGNER_MATERIAL, 1)
                     .await?;
                 let c = tapp_common::kms::commitment(
                     &req.app_id,
@@ -3064,10 +3108,20 @@ impl TappService for TappServiceImpl {
         // Refused here rather than by the KMS: the material goes into this app's evidence and
         // into an event, so its form and size are ours to bound, not the KMS parser's.
         report_data::check_material(&req.material).map_err(Status::invalid_argument)?;
+        // 0 is what an app that predates the field sends: version 1, as before.
+        let key_version = match req.key_version {
+            0 | 1 => 1,
+            2 => 2,
+            other => {
+                return Err(Status::invalid_argument(format!(
+                    "key_version {other}: there are versions 1 and 2"
+                )))
+            }
+        };
 
-        let (secret, answer) = self.kms_derive(app_id, &req.material).await?;
+        let (secret, answer) = self.kms_derive(app_id, &req.material, key_version).await?;
 
-        let c = tapp_common::kms::commitment(app_id, &req.material, &secret)
+        let c = tapp_common::kms::commitment_for(key_version, app_id, &req.material, &secret)
             .map_err(|e| Status::internal(e.to_string()))?;
         let measured = self
             .measure_secret_resource(app_id, &c.material, true, Some(&c), None, Some(&answer))
@@ -3085,6 +3139,7 @@ impl TappService for TappServiceImpl {
             commitment: hex::decode(&c.commitment[2..])
                 .map_err(|_| Status::internal("invalid commitment encoding"))?,
             measured_in_evidence: measured,
+            key_version,
         }))
     }
 }
@@ -3226,6 +3281,44 @@ pub fn init_tracing(config: &config::LoggingConfig) -> TappResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_version_1_key_passed_off_as_version_2_does_not_open() {
+        use tapp_common::hybrid_kem::{seal, KemKeyPair, Recipient, CONTEXT_KMS_APP_KEY};
+        let ec = k256::SecretKey::from_slice(&[7; 32]).unwrap();
+        let ec_public = {
+            use k256::elliptic_curve::sec1::ToEncodedPoint;
+            ec.public_key().to_encoded_point(false).as_bytes().to_vec()
+        };
+        let kem = KemKeyPair::generate();
+        let to = Recipient {
+            ec_public_key: &ec_public,
+            kem_public_key: kem.public_key(),
+        };
+        let private = ec.to_bytes().to_vec();
+
+        let v1 = seal(to, CONTEXT_KMS_APP_KEY, &[1; 32]).unwrap();
+        let v2 = seal(to, kms_client::CONTEXT_KMS_APP_KEY_V2, &[2; 32]).unwrap();
+        assert_eq!(
+            open_kms_answer(&private, &kem, &v1, false, 1).unwrap(),
+            vec![1; 32]
+        );
+        assert_eq!(
+            open_kms_answer(&private, &kem, &v2, false, 2).unwrap(),
+            vec![2; 32]
+        );
+        // Someone on the path strips `version: 2` from the request and writes it back into the
+        // response: the version-1 key under the version-1 context does not open as version 2.
+        assert!(open_kms_answer(&private, &kem, &v1, false, 2).is_err());
+        assert!(open_kms_answer(&private, &kem, &v2, false, 1).is_err());
+        // And a version-2 key never comes in ECIES, require_hybrid or not.
+        let ecies = ecies::encrypt(&ec_public, &[2; 32]).unwrap();
+        assert!(open_kms_answer(&private, &kem, &ecies, false, 2).is_err());
+        assert_eq!(
+            open_kms_answer(&private, &kem, &ecies, false, 1).unwrap(),
+            vec![2; 32]
+        );
+    }
 
     const PIN: &str = "0x8745d897b66f77d711afa62f282b6b540236e72c3d5d1a2b1e18875f1fc33298";
 
