@@ -26,7 +26,7 @@ plus `registered_at` (the current on-chain registration epoch),
 |---|---|
 | `app_signer` | Stable secp256k1 application address, derived from an authenticated typed app-signer identity. Empty if none has been acquired. |
 | `identities` | Typed, attested node/app/TLS public-key descriptions, including KMS commitment references where applicable. |
-| `key_commitments` | Canonical algorithm-neutral KMS commitments, also referenced by KMS identities. |
+| `key_commitments` | Canonical algorithm-neutral KMS commitments, also referenced by KMS identities. One per material and scheme (`poseidon-bn254-4-v1`, or `-v2` for a version-2 key). |
 | `node_signer` | The registered node's address, matched to its verified attestation. |
 | `tee_url` | Its management/evidence endpoint. |
 | `tls_spki_sha256` | The **app** TLS public key's SPKI SHA256 hash, as `0x` plus 64 hex digits. |
@@ -134,7 +134,10 @@ parameters: width 5, 8 full rounds, 60 partial rounds, exponent 5, zero initial
 capacity, and the constants pinned by `light-poseidon = 0.4.0`. Encode `C` as a
 canonical 32-byte big-endian field element, strictly below the Fr modulus.
 The context is public and can be computed outside a future proof circuit;
-the secret-dependent relation uses Poseidon.
+the secret-dependent relation uses Poseidon. A version-2 KMS key (tapp-server
+≥0.12.0) is committed under `poseidon-bn254-4-v2`: the same relation with the tag
+`tapp-kms-commit-v2` ([KMS_COMMITMENT.md](KMS_COMMITMENT.md#version-2-keys)). Identities
+(`app_signer`, `tls`) still take version-1 keys.
 
 The outer AA event log continues to hash/extend with SHA384 into RTMR3.
 Successful KMS retrieval records `app_id`, normalized `material`, `key_commitment`,

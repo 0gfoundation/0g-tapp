@@ -113,7 +113,9 @@ the node unwrap the master key with the current key and decrypt old data. The ma
 changes, so it opens every snapshot of that volume.
 
 **Rotating the master key works and costs a full re-encryption** — `O(volume size)`, tens of
-minutes for a large volume, per rotation. There is no cheap version, for a structural reason:
+minutes for a large volume, per rotation. (The one re-keying tapp-server does, moving a volume to
+a version-2 KMS key — [KMS.md](KMS.md#version-2-keys) — is such a copy, done once, into a new
+volume: `O(data held)` rather than `O(volume size)`, because it copies files, not sectors.) There is no cheap version, for a structural reason:
 random access requires each sector to be independently decryptable, independence means old
 sectors stay readable under the same key, and making them unreadable means rewriting them.
 

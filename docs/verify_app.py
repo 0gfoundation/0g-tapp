@@ -35,7 +35,8 @@ not checked against attestation.
 
 This script preserves legacy node/KMS verification only. It does not validate or
 authorize the >=0.11.1 identities/key_commitments schema or future evidence.extensions.
-Use tapp-cli >=0.11.1 or Scan's identities_verified result for typed app/TLS identity
+Use tapp-cli >=0.11.1 (>=0.12.0 once an app takes version-2 KMS keys, committed as
+poseidon-bn254-4-v2) or Scan's identities_verified result for typed app/TLS identity
 discovery; absence of legacy kms_keys is not proof that no KMS key was acquired."""
 import sys, os, json, base64, struct, subprocess, re, binascii, hashlib, secrets
 import atexit, shlex, shutil, tempfile

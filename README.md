@@ -130,6 +130,20 @@ the app re-derives the same key on demand, which is what lets data survive
 reboots (a reboot wipes the kernel's key and locks the volume) and move between
 hosts (copy the image file; the destination node derives the same key).
 
+With a KMS cluster that has version-2 keys (tapp-server ≥0.12.0;
+[docs/KMS.md](docs/KMS.md#version-2-keys)), the volume is keyed by the app's version-2 key,
+which a quantum computer cannot recompute from the KMS's public key: a new volume is made that
+way, and an existing one is **moved at the app's next start** — its files copied into a fresh
+volume under the new key (a new LUKS volume key as well), the old image deleted. The copy needs
+free space on the data disk for what the volume holds; without it, or without a version-2 key,
+the volume stays on version 1 with a warning and a later start tries again. Once on version 2
+it never goes back. The image is `<app_id>.v2.img` (version 1: `<app_id>.img`). Do not run a
+tapp-server older than 0.12.0 on a node whose volumes have moved: it does not know the version-2
+image, makes a new, empty `<app_id>.img` and starts the app on that. 0.12.0 then finds two volumes
+and starts the app on neither until someone deletes the one not to keep. A copy of the
+old image someone kept still opens with the old key: version 2 protects what is written from
+then on.
+
 Encryption is what keeps the host from **reading** the data or **forging** it. It does not make
 the volume tamper-evident, and it does not prove the volume is the **latest** state — a disk
 from last month decrypts today with the same key and passes every check. An app for which
@@ -189,7 +203,7 @@ services: ...
 | `encrypted` (default) | data disk, LUKS, KMS key | TEE only | **still there** |
 | `plain` | data disk, plaintext | whoever holds the disk | still there |
 | `ram` | RAM rootfs | TEE only | gone |
-| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (key dies with the signer; volume is wiped and recreated) |
+| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (key dies with the tapp-server process, as the signer does; volume is wiped and recreated) |
 
 `plain` is for data that protects itself — the KMS's own TEE-sealed share is
 the canonical case (and what breaks the KMS↔FDE bootstrap circle: a KMS node
@@ -266,15 +280,16 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 |---|---|
 | `app_id` | The exact app namespace covered by this runtime data (empty for the common node identity). |
 | `identities` | tapp-server ≥0.11.1: typed `node_signer`, `app_signer`, and `tls` public keys, their algorithm, encoding, derivation and source. KMS identities reference a commitment. See [APP_IDENTITY.md](docs/APP_IDENTITY.md). |
-| `key_commitments` | Algorithm-neutral `poseidon-bn254-4-v1` commitments to fetched KMS secrets, scoped to appId and decoded material. Each must occur in this app's replayed event log. No signing curve or address is inferred from a generic secret. |
+| `key_commitments` | Algorithm-neutral `poseidon-bn254-4-v1` commitments to fetched KMS secrets (`poseidon-bn254-4-v2` for a version-2 key, ≥0.12.0 — see [Key versions](#key-versions-post-quantum)), scoped to appId and decoded material, one per material and scheme. Each must occur in this app's replayed event log. No signing curve or address is inferred from a generic secret. |
 | `kms_keys` | Legacy address/public-key declarations. Read for compatibility; new generic KMS calls do not create these entries. |
 | `nonce` | Caller-supplied challenge, echoed back. A quote is self-authenticating but undated, so without a challenge a cached quote is indistinguishable from a fresh one. Pass `get-evidence --nonce <hex>` (≤64 bytes, must be random). |
 | `signer` | The Ethereum address derived inside the enclave — the identity `TappRegistry` records. Verifiers match it against the registered `signerAddress` to prove a signed message and the on-chain identity come from the same app on this TEE. |
+| `tls_exporter` | tapp-server ≥0.12.0: the TLS 1.3 exporter (label `EXPERIMENTAL-0g-tapp-evidence`, 32 bytes) of the connection the evidence was requested on — over the node's TLS listener, or through app-tls from an app's own endpoint. A caller that finds its own exporter here, for the app it asked about, knows the TEE is the other end of *its* connection. See [Connection-bound evidence](#connection-bound-evidence). |
 | `tls_public_key` | sha256 of the app's TLS SubjectPublicKeyInfo, when it has one. This is what lets a client tie the certificate it was handed during a TLS handshake to a TEE running this app. |
 
 `GetEvidence` with an `app_id` answers for an app that was started this boot (running, or stopped since) and for one that is **being started**. The last is for the KMS's attested admission: before it releases an encrypted app's volume key, the KMS has the verifier check this node's evidence for the app, and the start is waiting for that key. Such evidence proves the app's signer is held in this TEE, not that the app runs — there is no `start_app` event for it yet, and reconciliation (verify-app, the scan) reads that event. A second `start-app` of an app that is being started is refused.
 
-`app_id`, `identities`, and `key_commitments` are explicit, including empty values. Optional legacy fields, nonce and TLS hash are omitted when unused. Two consequences for verifiers:
+`app_id`, `identities`, and `key_commitments` are explicit, including empty values. Optional legacy fields, nonce, TLS hash and connection exporter are omitted when unused. Two consequences for verifiers:
 
 - **A quote alone no longer names its signer** — the structure must accompany it. Nothing in the system passes a bare quote.
 - **Hash the bytes exactly as transmitted.** Never re-serialise them to check the hash.
@@ -283,11 +298,66 @@ Attestation evidence returned by `GetEvidence` commits the application's TEE-der
 
 Evidence from servers before v0.4.0 has no `runtime_data` field and a `report_data` whose first 20 bytes are the signer, zero-padded. Both readings are supported (`tapp-common/src/report_data.rs`, `tapp-common/src/verify.rs`); a missing field is reported as such rather than as a signer mismatch.
 
+### Connection-bound evidence
+
+`tls_public_key` proves the TEE holds a key. It does not prove the TEE is the other end of a
+given connection: anyone with a copy of that key completes the handshake too, and can pass the
+caller's challenge to the genuine node and hand its fresh evidence back. A pin (`--tls-pin`)
+cannot tell the two apart.
+
+From tapp-server 0.12.0 the TLS listener (:50052) is TLS 1.3 only, and `GetEvidence` over it
+writes the connection's exporter into `runtime_data.tls_exporter`. Both ends of a TLS 1.3
+connection derive the same exporter from that connection's handshake and nobody else can, a
+holder of the private key included, since the key only signs the handshake. A relay has two
+connections, so the node's evidence names the relay's connection and not the caller's. Verify
+evidence fetched over a connection, and send on that same connection:
+
+```bash
+export TAPP_AS_ENDPOINT=https://tappscan.0g.ai:50004 TAPP_AS_PUBKEY=0x<AS pin, docs/TAPPSCAN.md>
+tapp-cli -s https://<node>:50052 --tls-pin 0x<node pin> --attest-connection -k 0x<owner-key> start-app …
+```
+
+`--attest-connection` (tapp-cli ≥0.12.0) needs `--tls-pin`, the node's pin (its evidence's
+`tls_public_key`): anyone can run a genuine tapp node, and the pin says which one is meant. It
+fetches the node's evidence over the connection the command then uses, checks the quote with
+the AS (which must be pinned, or on this machine) and the boot chain against the published reference values, checks
+that the evidence names this connection (the exporter) and attests the key it was made with, and
+refuses to send anything otherwise. Not with `--insecure`. The AS can be your own, on this
+machine (`TAPP_AS_ENDPOINT=127.0.0.1:50004`, no pin needed) — or elsewhere, reached through an
+SSH tunnel to this machine: unpinned and remote it is refused, your own included, since what is
+sent rides on its verdict. The connection does not re-dial: if
+it breaks, the command fails rather than continue over a connection nothing attested. Every
+connection a command opens is attested (`start-app` opens several), and all must reach the same
+node. `verify-app` in direct mode against an `https://` server reports the same check as
+`connection : ✓`.
+
+That covers what the node serves on its TLS listener. An app's own TLS is another connection,
+one tapp-server never sees, so for that put **app-tls** in front of the app
+([`docs/APP_TLS.md`](docs/APP_TLS.md), "Bound to the connection"). It terminates TLS 1.3 with
+the app's attested key, answers `/.well-known/tapp-evidence?nonce=…` with the app's evidence
+naming that very connection (it asks tapp-server for it over the Unix socket, the only place a
+caller may name a connection, and only for an app), and forwards everything else to the app.
+Check an app through it with
+
+```bash
+tapp-cli verify-app --app-id <app> --rpc-url <rpc> --contract 0x<registry> \
+  --endpoint https://<host>:<port> --as-pubkey 0x<AS pin, docs/TAPPSCAN.md>
+```
+
+which also reconciles whatever answers with the app's on-chain registration (signer, compose,
+volumes, images): its clients reach a registered node of that app, not merely some genuine tapp
+node. It says `ATTESTED` only with the AS pinned or on this machine (an SSH tunnel to it counts),
+since that is what you would send on. Two limits: a process on the same node that can
+open the tapp socket can forge the binding for any app (the socket already hands out every
+app's key), and none of this helps if quotes themselves can be forged.
+
 ### App TLS certificates
 
 `GetAppTlsCert` hands an application the two files a TLS server wants — `key_pem` and `cert_pem` (P-256) — plus a `csr_pem` for reissuing elsewhere and `public_key_sha256`. The certificate is self-signed unless `ca_url` is configured.
 
 `GetAppCsr` returns a signing request for a domain of your choosing, so a public CA can certify the same key. It is **public** — a signing request carries a public key, a name and a proof of possession, all of which the resulting certificate publishes anyway — so it needs neither the socket nor a key, and the app need not exist yet. The two certificates are not alternatives: one key can carry both, and then a browser checking the CA's name and a verifier checking the attested key both pass on the same endpoint.
+
+`app-tls serve` presents such a certificate for the app's own domain names itself, beside the self-signed one, and replaces it without a restart: it orders and renews it by ACME (TLS-ALPN-01 on its own port, `APP_TLS_ACME`), or takes one the owner installs with `tapp-cli set-app-cert` (`SetAppCert`, owner-signed and measured; `get-app-cert` shows it, or with `--from` the chain an endpoint presents). A `kms` app's ACME account is derived by the KMS, so a CAA record can name it. See [`docs/APP_TLS.md`](docs/APP_TLS.md), "The app's own domain names".
 
 **To actually serve HTTPS from an app, see [`docs/APP_TLS.md`](docs/APP_TLS.md)** — a copyable compose file that works with an unmodified `nginx` or `envoy`. A sidecar (the `tls-init` sidecar) fetches the certificate into a shared volume and exits, so the application reads two ordinary PEM files and never speaks gRPC.
 
@@ -401,7 +471,9 @@ bind_address = "127.0.0.1:50051"
 # bootstrap a pin from attested evidence over any channel:
 #   tapp-cli -s https://<host>:50052 --insecure get-evidence   # verify quote,
 #   tapp-cli -s https://<host>:50052 --tls-pin 0x<tls_public_key> …
-# `--insecure` alone encrypts but defeats passive observers only. "" disables.
+# `--insecure` alone encrypts but defeats passive observers only. TLS 1.3 only
+# (tapp-server >= 0.12.0), and evidence fetched over it names the connection:
+# see "Connection-bound evidence" (`--attest-connection`). "" disables.
 tls_bind_address = "0.0.0.0:50052"
 
 # Recommended. Listened on IN ADDITION to bind_address, and the only transport that
@@ -457,6 +529,9 @@ node_urls = [
     "https://kms-node-1:9443",
     "https://kms-node-2:9443",
 ]
+# Take the KMS's answers only hybrid-encrypted (secp256k1 + ML-KEM-768), refusing ECIES
+# alone; turn on once every node above speaks it (docs/KMS.md, "Post-quantum transport"):
+# require_hybrid = false
 # How long a start keeps retrying while the KMS cannot yet see a fresh registration
 # (default 240000 ms; keep it under the KMS's 300 s timestamp tolerance):
 # [kbs.retry]
@@ -1016,6 +1091,10 @@ fails whichever way it came. tapp-cli ≥ 0.11.2 relays through the scans below 
 ≤ 0.11.1 relays through scan URLs that are no longer current, so there pass `--relay <this network's scan URL>` (chain mode): mainnet
 `https://tappscan.0g.ai`, testnet `https://tappscan-testnet.34-122-75-6.sslip.io`.
 
+Direct mode against an `https://` server fetches the evidence over a TLS 1.3 connection and
+reports whether it names that connection (`connection : ✓`; `✗` fails the run, a node before
+0.12.0 shows `-`). See [Connection-bound evidence](#connection-bound-evidence).
+
 `docs/verify_app.py` does all of the above the same way (give it the AS, pin and relay as
 `AS_ENDPOINT`, `AS_PUBKEY`, `RELAY`), except the owner check (it does not read
 `claim_config`), the ≥0.11.1 `identities`/`key_commitments` (it does not validate them) and
@@ -1025,7 +1104,12 @@ settings it was taken under.
 
 The AS is trusted for the quote, so **pin it** (`--as-pubkey`, or `TAPP_AS_PUBKEY` once;
 the current value is in [`docs/TAPPSCAN.md`](docs/TAPPSCAN.md)). Unpinned, anyone on the
-path could forge every verdict: verify-app warns and never reports better than ⚠️. A
+path could forge every verdict: with the default AS verify-app warns and never reports better
+than ⚠️. To trust no one else's AS, run your own (0g-tapp-verifier `tdx-boot-chain/`) and name
+it with `--as-endpoint`. On this machine (`127.0.0.1:50004`) it needs no pin. Elsewhere and
+unpinned, verify-app shows its verdict with a reminder that this trusts the network path to it,
+but nothing is sent on it: `--attest-connection` refuses it and `--endpoint` does not say
+`ATTESTED`. Reach it through an SSH tunnel instead, and it is on this machine. A
 **dev** image's boot chain is reported ⚠️, not ✅ — dev builds can carry an SSH key into
 the TD — and on **mainnet** (chain 16661) it fails, as it does in the scan's verdict and so
 at the KMS. "✅" means the boot chain matches a published image's digests; firmware
@@ -1094,7 +1178,9 @@ unix_socket_path = "/run/tapp/tapp.sock"
 services:
   app:
     volumes:
-      - /run/tapp/tapp.sock:/run/tapp/tapp.sock
+      # The directory, read-only. tapp-server makes a new socket when it restarts; a socket
+      # file bind-mounted on its own would stay the old one until the container restarts.
+      - /run/tapp:/run/tapp:ro
 ```
 
 ```bash
@@ -1132,9 +1218,24 @@ grpcurl -unix -plaintext -import-path proto -proto tapp_service.proto \
 
 Absent/empty `material` derives purely from the `app_id` namespace — byte-identical to the pre-material request, so existing callers and older KMS nodes are unaffected.
 
+### Key versions (post-quantum)
+
+The KMS's master is a BLS12-381 scalar whose public key is public, so a quantum computer could derive it, and with it every key derived from it alone. A KMS cluster with **version-2 keys** holds a second, symmetric master beside it, with no public key, and a version-2 key needs both ([docs/KMS.md](docs/KMS.md#version-2-keys)). The two versions are different keys of the same `app_id` and `material`.
+
+`GetSecretResourceRequest.key_version` (tapp-server ≥0.12.0) picks one: `0`/`1` the version-1 key, as before; `2` the version-2 key, which fails when the KMS cluster has none yet. The response's `key_version` says which it is, and its commitment is under that version's scheme (`poseidon-bn254-4-v1` / `-v2`). An older tapp-server ignores the field and answers version 1, so check the response — `tapp_common::kms::get_secret_for` does.
+
+```bash
+grpcurl -unix -plaintext -import-path proto -proto tapp_service.proto \
+  -d '{"app_id": "my-app", "material": "deadbeef01", "key_version": 2}' \
+  /run/tapp/tapp.sock tapp_service.TappService/GetSecretResource
+tapp-cli -s /run/tapp/tapp.sock get-secret-resource --app-id my-app --material deadbeef01 --key-version 2
+```
+
+Nothing moves to version 2 by itself here: a key an app uses as an identity keeps its address only on version 1, and data it encrypted needs the version-1 key to read. An app moving its data takes both keys — decrypt with 1, encrypt with 2 — and its evidence then carries both commitments, which is allowed: one per material and scheme. Encrypted data volumes move by themselves (see [Where app data lives](#where-app-data-lives-encrypted-volumes)).
+
 ### A stable identity from the KMS
 
-The app's signer — the key `GetAppSecretKey` returns and the address registered on chain — is made inside the TEE and changes whenever tapp-server restarts or the VM reboots. That is right for the node's identity, but not for an app whose address is known outside: an address on a contract's allowlist, an oracle's signer, anything a counterparty has pinned. Such an app signs with a KMS key instead. `GetSecretResource` returns the same 32-byte secret for the same `app_id` and `material` on every node of the app, every time.
+The app's signer — the key `GetAppSecretKey` returns and the address registered on chain — is made inside the TEE and changes whenever tapp-server restarts or the VM reboots. (From ≥0.12.0 `GetAppSecretKey` also returns `root_secret`: 32 bytes per app, symmetric, with the same lifetime, for an app to derive keys of its own from — a sealing key, an ML-KEM key. The signer is itself derived from it, one-way, so a quantum adversary who recovers the signer's private key from its public one learns nothing about `root_secret` or what the app derived from it; see [docs/KMS.md](docs/KMS.md#post-quantum-transport).) That is right for the node's identity, but not for an app whose address is known outside: an address on a contract's allowlist, an oracle's signer, anything a counterparty has pinned. Such an app signs with a KMS key instead. `GetSecretResource` returns the same 32-byte secret for the same `app_id` and `material` on every node of the app, every time.
 
 With tapp-server ≥0.11.1, call the socket-only `GetAppSigner(app_id)` for the stable
 application identity. It uses the fixed `70726f7669646572` (hex `provider`) material
@@ -1148,13 +1249,14 @@ TLS uses a separate P-256 declaration under material `746c73`.
 Commitment parameters and future proof boundaries are described in
 [APP_IDENTITY.md](docs/APP_IDENTITY.md). The node signer and on-chain node
 registration remain unchanged. Cache secrets in memory rather than repeatedly
-fetching them: each generic fetch adds an event to the log carried by verification.
+fetching them: tapp-server ≥ 0.12.0 measures each key once per boot, but ≤ 0.11.1 adds an
+event to the log carried by verification for every fetch.
 
 **Legacy implementations that emitted `kms_keys`** interpreted generic secrets as secp256k1 keys:
 
 - Those legacy responses carried `eth_address` (20 bytes) and `compressed_public_key` (33 bytes), shown by grpcurl as base64-encoded `ethAddress` and `compressedPublicKey`. Legacy CLI snapshots printed them in hex. These fields are now reserved; current generic secrets carry a commitment rather than an inferred signing identity.
 - From then to the end of the boot, `GetEvidence` for the app lists the key in `runtime_data.kms_keys` (see [Trusted Execution Environment](#trusted-execution-environment)). A restarted tapp-server reads the list back from this boot's `get_secret_resource` events, which name the same address; a key is listed only once its event is written.
-- **Ask once per boot.** Every request adds an event (about 1 KB) to the event log, and every verification carries the whole log: an AS on default settings refuses a request past 4 MiB, at which point the node fails verification, and with attested admission on, the KMS. Keep the key in memory instead of asking again.
+- **Ask once per boot.** Every verification carries the whole event log, and an AS on default settings refuses a request past 4 MiB, at which point the node fails verification, and with attested admission on, the KMS. tapp-server ≥ 0.12.0 adds one event of about 0.5 KB per key per boot: asking again for a key the log already names adds nothing, unless this answer is the first to come over a connection checked against attestation. tapp-server ≤ 0.11.1 adds an event of 1–2 KB (it copies the app's hashes) for every request, enough to reach the limit after one or two thousand ([#183](https://github.com/0gfoundation/0g-tapp/issues/183)). Keep the key in memory instead of asking again; each distinct key still adds an event.
 - A verifier that checks the evidence learns that this TEE, registered on chain for the app, holds the key. `verify-app` lists each node's keys and fails the run when more than one key is attested for a material.
 - `material` must be hex (digits in either case, with an optional `0x`) of at most 256 bytes; anything else is refused with `INVALID_ARGUMENT` before the KMS is asked.
 - Whatever holds the socket and names the app adds to its list, including `get-secret-resource` run on the host.

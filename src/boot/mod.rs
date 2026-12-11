@@ -13,11 +13,16 @@ pub use measurement::{AppMeasurement, ComposeMeasurement, HashAlgorithm};
 pub type VolumeKeyFut =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + Send>>;
 
+/// Fetches, and measures, the app's encrypted-volume key of a KMS key version (1 or 2), as
+/// the volume on disk needs it: one start can take both, while it moves a version-1 volume
+/// to version 2 (see `volume::ensure_encrypted`).
+pub type VolumeKeys = Box<dyn Fn(u32) -> VolumeKeyFut + Send + Sync>;
+
 /// How this start provides the app's `./data`, resolved by the RPC layer from
 /// the compose's declared `x-tapp.data` mode plus what the node can actually do.
 pub enum DataPlan {
     /// LUKS on the data disk, key from the KMS (mode `encrypted` on a KMS node).
-    Encrypted(VolumeKeyFut),
+    Encrypted(VolumeKeys),
     /// Plain persistent directory on the data disk (mode `plain`).
     Plain,
     /// LUKS on the data disk keyed from the app signer, wiped when unopenable (mode `scratch`).
@@ -424,23 +429,7 @@ enable_eventlog = true
         // files are staged and containers start. Strict on failure: starting the
         // app on the wrong storage would be a silent downgrade the owner cannot see.
         let provisioned = match data_plan {
-            DataPlan::Encrypted(key_fut) => {
-                async {
-                    let key = key_fut.await.map_err(|e| {
-                        TappError::from(DockerError::ContainerOperationFailed {
-                            operation: "fde_volume_key".to_string(),
-                            reason: format!(
-                                "KMS refused the volume key: {e} — the app's data volume \
-                             cannot be opened. Is this node registered on-chain for \
-                             the app (start-app --register-onchain)? Apps that must \
-                             start without the KMS can declare x-tapp.data: plain|ram|scratch."
-                            ),
-                        })
-                    })?;
-                    volume::ensure_mounted(&app_id, &key).await
-                }
-                .await
-            }
+            DataPlan::Encrypted(keys) => volume::ensure_encrypted(&app_id, &keys).await,
             DataPlan::Scratch(key_fut) => {
                 async {
                     let key = key_fut.await.map_err(|e| {
@@ -809,6 +798,7 @@ enable_eventlog = true
         request: GetEvidenceRequest,
         signer_eth_address: &[u8],
         tls_public_key: Option<String>,
+        tls_exporter: Option<tapp_common::bound_tls::Exporter>,
         kms_keys: Vec<crate::report_data::KmsKey>,
         identities: Vec<crate::identity::KeyIdentity>,
         key_commitments: Vec<crate::identity::KeyCommitment>,
@@ -858,6 +848,7 @@ enable_eventlog = true
         runtime_data.identities = identities;
         runtime_data.key_commitments = key_commitments;
         runtime_data.tls_public_key = tls_public_key.unwrap_or_default();
+        runtime_data.tls_exporter = tls_exporter.map(|e| e.to_hex()).unwrap_or_default();
         runtime_data.kms_keys = kms_keys;
         let (runtime_data_bytes, report_data) = runtime_data.seal()?;
 
@@ -865,6 +856,7 @@ enable_eventlog = true
             app_id = %app_id,
             signer = %runtime_data.signer,
             nonce_len = request.nonce.len(),
+            connection_bound = !runtime_data.tls_exporter.is_empty(),
             kms_keys = runtime_data.kms_keys.len(),
             report_data = %hex::encode(&report_data),
             "Generating evidence"
@@ -1466,9 +1458,91 @@ enable_eventlog = true
     }
 }
 
+/// Where docker keeps its credentials: `$DOCKER_CONFIG/config.json`, else
+/// `~/.docker/config.json`, as the docker CLI looks for it.
+pub fn docker_config_file() -> PathBuf {
+    std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker")))
+        .unwrap_or_else(|| PathBuf::from("/root/.docker"))
+        .join("config.json")
+}
+
+/// The registries docker holds credentials for, in the form `docker logout` takes. None
+/// when the file is missing or unreadable: then there is nothing to choose between.
+pub fn logged_in_registries(config: &Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(config) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut registries: Vec<String> = config["auths"]
+        .as_object()
+        .map(|auths| {
+            auths
+                .keys()
+                .map(|k| match k.as_str() {
+                    "https://index.docker.io/v1/" => "docker.io".to_string(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    registries.sort();
+    registries.dedup();
+    registries
+}
+
+/// The registry a logout means: the one named; else the one registry the node is logged in
+/// to; Docker Hub when it is logged in to none, as `docker logout` does; and refused when it
+/// is logged in to several, rather than logging out of one it was not asked to.
+pub fn logout_registry(named: &str, logged_in: &[String]) -> Result<String, String> {
+    if !named.is_empty() {
+        return Ok(named.to_string());
+    }
+    match logged_in {
+        [] => Ok("docker.io".to_string()),
+        [only] => Ok(only.clone()),
+        several => Err(format!(
+            "logged in to several registries ({}); name one with --registry",
+            several.join(", ")
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logout_without_a_registry_means_the_one_logged_in_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        assert!(logged_in_registries(&config).is_empty());
+        assert_eq!(logout_registry("", &[]).unwrap(), "docker.io");
+
+        std::fs::write(&config, r#"{"auths":{"ghcr.io":{"auth":"eA=="}}}"#).unwrap();
+        let one = logged_in_registries(&config);
+        assert_eq!(one, ["ghcr.io"]);
+        assert_eq!(logout_registry("", &one).unwrap(), "ghcr.io");
+        assert_eq!(logout_registry("quay.io", &one).unwrap(), "quay.io");
+
+        // A credential helper leaves empty entries; Docker Hub is keyed by its index URL.
+        std::fs::write(
+            &config,
+            r#"{"auths":{"ghcr.io":{},"https://index.docker.io/v1/":{}},"credsStore":"x"}"#,
+        )
+        .unwrap();
+        let two = logged_in_registries(&config);
+        assert_eq!(two, ["docker.io", "ghcr.io"]);
+        let refused = logout_registry("", &two).unwrap_err();
+        assert!(refused.contains("docker.io, ghcr.io"), "{refused}");
+        assert_eq!(logout_registry("ghcr.io", &two).unwrap(), "ghcr.io");
+
+        std::fs::write(&config, "not json").unwrap();
+        assert!(logged_in_registries(&config).is_empty());
+    }
 
     #[test]
     fn evidence_reserves_an_empty_extension_namespace_outside_the_runtime_hash() {

@@ -84,13 +84,6 @@ pub fn verify_timestamp(timestamp: i64) -> bool {
     (now - timestamp).abs() <= MAX_TIMESTAMP_DIFF
 }
 
-/// "method_name:timestamp" — the message this server signs when IT calls the
-/// KMS (`GetSecretResource:<ts>`, the KMS's auth format). Inbound RPCs are not
-/// accepted in this form; they use [`build_sign_message_v2`].
-pub fn build_sign_message(method_name: &str, timestamp: i64) -> String {
-    format!("{}:{}", method_name, timestamp)
-}
-
 /// Build the body-bound message format: "method_name:0x<sha256>:timestamp".
 ///
 /// `body_hash` is sha256 over the encoded protobuf request message — the exact
@@ -315,12 +308,6 @@ mod tests {
         // …and beyond that refused.
         assert!(!verify_timestamp(now - 700));
         assert!(!verify_timestamp(now + 700));
-    }
-
-    #[test]
-    fn test_build_sign_message() {
-        let message = build_sign_message("StartApp", 1234567890);
-        assert_eq!(message, "StartApp:1234567890");
     }
 
     // Integration test with real signature

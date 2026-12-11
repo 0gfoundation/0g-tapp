@@ -24,6 +24,10 @@ cvm/*.qcow2
 cvm/*.deb
 cvm/disk.raw
 
+# Binaries copied in to build the sidecar images (docker/*/Dockerfile)
+docker/tls-init/tapp-cli
+docker/app-tls/app-tls
+
 # Python bytecode (examples/sign_message.py)
 __pycache__/
 

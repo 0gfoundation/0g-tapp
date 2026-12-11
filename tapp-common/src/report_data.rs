@@ -95,6 +95,21 @@ pub struct RuntimeData {
     /// The app's TEE-derived signer, `0x…`. This is the identity TappRegistry records.
     pub signer: String,
 
+    /// The TLS exporter of the connection this evidence was requested on, `0x…`, as
+    /// [`crate::bound_tls::Exporter`]. Present when the request reached the node's TLS
+    /// listener (always TLS 1.3), or came over the Unix socket from a TLS terminator in front
+    /// of the app (app-tls) naming the connection it was asked on; absent otherwise.
+    ///
+    /// It binds this evidence to one connection. Both ends of a TLS 1.3 connection derive
+    /// the same value from that connection's handshake, and nobody else can — including
+    /// whoever holds the node's TLS private key, which only signs the handshake. So a
+    /// caller that finds its own exporter here knows the TEE is the other end of *its*
+    /// connection, not merely a holder of the attested key: someone who has the key and
+    /// relays the caller's challenge to the genuine node gets back the exporter of their
+    /// own connection to it, which matches nothing the caller derived.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_exporter: String,
+
     /// sha256 of the app's TLS public key, `0x…`. Reserved — populated once apps derive a
     /// TLS key, at which point this is what lets a client tie the certificate it was
     /// handed during a handshake to a TEE running this app.
@@ -435,6 +450,7 @@ impl RuntimeData {
                 format!("0x{}", hex::encode(nonce))
             },
             signer: format!("0x{}", hex::encode(signer_eth_address)),
+            tls_exporter: String::new(),
             tls_public_key: String::new(),
             kms_keys: Vec::new(),
         })
@@ -503,6 +519,28 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert!(!s.contains("nonce"), "got {}", s);
         assert!(!s.contains("tls_public_key"), "got {}", s);
+        assert!(!s.contains("tls_exporter"), "got {}", s);
+    }
+
+    #[test]
+    fn a_tls_exporter_is_committed_and_reads_back() {
+        let mut rd = RuntimeData::new(&SIGNER, b"chal").unwrap();
+        let (_, without) = rd.seal().unwrap();
+        rd.tls_exporter = format!("0x{}", "ef".repeat(crate::bound_tls::EXPORTER_LEN));
+        let (bytes, with) = rd.seal().unwrap();
+        assert_ne!(
+            with, without,
+            "the exporter must change what the quote commits to"
+        );
+        let parsed: RuntimeData = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.tls_exporter, rd.tls_exporter);
+        // Sorted between signer and tls_public_key, as CoCo-AS's canonical JSON puts it.
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(
+            s.find("\"signer\"").unwrap() < s.find("\"tls_exporter\"").unwrap(),
+            "got {}",
+            s
+        );
     }
 
     #[test]
@@ -554,6 +592,7 @@ mod tests {
 
     fn full() -> RuntimeData {
         let mut rd = RuntimeData::new(&SIGNER, b"chal").unwrap();
+        rd.tls_exporter = format!("0x{}", "ef".repeat(32));
         rd.tls_public_key = format!("0x{}", "cd".repeat(32));
         rd.kms_keys = vec![
             KmsKey::of_secret("", &secret(1)).unwrap(),

@@ -7,6 +7,28 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    const PUBKEY: [u8; 65] = [4u8; 65];
+
+    fn req<'a>(
+        app_id: &'a str,
+        material: &'a str,
+        kem: Option<&'a [u8]>,
+        v: u32,
+    ) -> KeyRequest<'a> {
+        KeyRequest {
+            app_id,
+            pubkey: &PUBKEY,
+            material,
+            kem_public_key: kem,
+            key_version: v,
+        }
+    }
+
+    /// A signer for tests that look at everything but the signatures.
+    fn no_sign(_: &[u8]) -> Result<Vec<u8>> {
+        Ok(vec![1u8; 65])
+    }
+
     #[tokio::test]
     async fn a_key_request_recovers_after_the_pre_start_negative_expires() {
         use std::sync::{
@@ -40,7 +62,7 @@ mod tests {
         };
         let client = KmsClient::new(vec![server.uri()], &retry);
         let (secret, _) = client
-            .get_encrypted_secret("fresh-app", 1, "pubkey", "signature", "")
+            .get_encrypted_secret(&req("fresh-app", "", None, 1), &no_sign)
             .await
             .unwrap();
         assert_eq!(secret, vec![0xca, 0xfe]);
@@ -61,7 +83,7 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
             .await
             .unwrap();
 
@@ -98,16 +120,258 @@ mod tests {
 
         // material passed through verbatim -> matches
         let (result, _) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "deadbeef01")
+            .get_encrypted_secret(&req("myapp", "deadbeef01", None, 1), &no_sign)
             .await
             .unwrap();
         assert_eq!(result, vec![0xca, 0xfe]);
 
         // empty material -> field omitted from the JSON body -> no match -> error
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
             .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_offered_kem_key_is_sent_and_an_absent_one_leaves_the_body_as_before() {
+        use wiremock::matchers::body_partial_json;
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .and(body_partial_json(
+                serde_json::json!({ "kem_pubkey": "ab12" }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "encrypted_secret": "0xcafe", "scheme": "hybrid-v1" }),
+            ))
+            .mount(&server)
+            .await;
+        let client = KmsClient::new(vec![server.uri()], &Default::default());
+
+        let (result, _) = client
+            .get_encrypted_secret(&req("myapp", "", Some(&[0xab, 0x12]), 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(result, vec![0xca, 0xfe]);
+
+        // With an offer, the ML-KEM key is vouched for apart too, for a KMS that predates
+        // request_signature; without one, neither field is in the body.
+        let with = serde_json::to_value(
+            req("a", "", Some(&[0xab, 0x12]), 1)
+                .signed(&no_sign)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(with["kem_signature"].is_string());
+        let body = serde_json::to_value(req("a", "", None, 1).signed(&no_sign).unwrap()).unwrap();
+        assert!(body.get("kem_pubkey").is_none() && body.get("kem_signature").is_none());
+        assert!(
+            body.get("version").is_none(),
+            "version 1 is left out, as before"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_version_2_request_says_so_and_takes_only_a_version_2_answer() {
+        use wiremock::matchers::body_partial_json;
+
+        // Node 1 predates versions: it ignores the field and answers version 1, with no
+        // `version` at all. Node 2 answers what was asked.
+        let old = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x01" })),
+            )
+            .mount(&old)
+            .await;
+        let new = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .and(body_partial_json(serde_json::json!({ "version": 2 })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x02", "version": 2 })),
+            )
+            .mount(&new)
+            .await;
+
+        let both = KmsClient::new(vec![old.uri(), new.uri()], &Default::default());
+        let (secret, answer) = both
+            .get_encrypted_secret(&req("myapp", "", None, 2), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!((secret, answer.url), (vec![0x02], new.uri()));
+
+        // With only the old node, version 2 is refused, saying why; version 1 is what it was.
+        let only_old = KmsClient::new(vec![old.uri()], &Default::default());
+        let refused = only_old
+            .get_encrypted_secret(&req("myapp", "", None, 2), &no_sign)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("predates version-2 keys"),
+            "{refused}"
+        );
+        let (secret, _) = only_old
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(secret, vec![0x01]);
+
+        // And a version-1 request is not answered by a version-2 key either.
+        let only_new_v2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "0x02", "version": 2 })),
+            )
+            .mount(&only_new_v2)
+            .await;
+        assert!(KmsClient::new(vec![only_new_v2.uri()], &Default::default())
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .is_err());
+    }
+
+    /// The exact text the KMS rebuilds (0g-kms `app_request::message_v2`; its test pins the
+    /// same string). A difference means every request is refused as signed by someone else.
+    #[test]
+    fn the_full_request_message_matches_the_kms() {
+        let m = full_request_message(
+            "app:with:colons",
+            &[0xab, 0xcd],
+            1_700_000_000,
+            "00112233445566778899aabbccddeeff",
+            2,
+            &PUBKEY,
+            Some(&[7u8; 1184]),
+        );
+        assert_eq!(
+            m,
+            format!(
+                "GetSecretResource:v2:1700000000:00112233445566778899aabbccddeeff:2:abcd:{}:\
+                 23d14211db431ee6c40bbd452e0484443668c9e30415aef5fba87cf2789e7112:app:with:colons",
+                "04".repeat(65)
+            )
+        );
+        assert_eq!(
+            full_request_message(
+                "a",
+                &[],
+                1,
+                "00112233445566778899aabbccddeeff",
+                1,
+                &PUBKEY,
+                None
+            ),
+            format!(
+                "GetSecretResource:v2:1:00112233445566778899aabbccddeeff:1::{}::a",
+                "04".repeat(65)
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn every_attempt_is_a_request_of_its_own_signed_over_the_whole_of_it() {
+        use k256::ecdsa::{RecoveryId, Signature, SigningKey, VerifyingKey};
+        use sha3::{Digest, Keccak256};
+        use std::sync::{Arc, Mutex};
+
+        // The first attempt fails after the KMS took it; the retry must not be the same request.
+        let server = MockServer::start().await;
+        let bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen = bodies.clone();
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(move |r: &wiremock::Request| {
+                let mut b = seen.lock().unwrap();
+                b.push(serde_json::from_slice(&r.body).unwrap());
+                if b.len() == 1 {
+                    ResponseTemplate::new(500)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "encrypted_secret": "cafe", "version": 2
+                    }))
+                }
+            })
+            .mount(&server)
+            .await;
+        let retry = crate::config::RetryConfig {
+            max_retries: 1,
+            initial_delay_ms: 1,
+            ..Default::default()
+        };
+        let key = SigningKey::random(&mut rand::thread_rng());
+        let pubkey = key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec();
+        let private: [u8; 32] = key.to_bytes().into();
+        let sign = move |m: &[u8]| -> Result<Vec<u8>> {
+            tapp_common::app_key::sign_message_eip191(&private, m).map_err(|e| anyhow!("{e}"))
+        };
+        let kem = [9u8; 1184];
+        let request = KeyRequest {
+            app_id: "my:app",
+            pubkey: &pubkey,
+            material: "0xAB01",
+            kem_public_key: Some(&kem),
+            key_version: 2,
+        };
+        KmsClient::new(vec![server.uri()], &retry)
+            .get_encrypted_secret(&request, &sign)
+            .await
+            .unwrap();
+
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert_ne!(bodies[0]["nonce"], bodies[1]["nonce"]);
+        assert_ne!(
+            bodies[0]["request_signature"],
+            bodies[1]["request_signature"]
+        );
+        for b in bodies.iter() {
+            // The KMS's check: rebuild the message from the body, recover the signer.
+            let message = full_request_message(
+                b["app_id"].as_str().unwrap(),
+                &hex::decode(b["material"].as_str().unwrap().trim_start_matches("0x")).unwrap(),
+                b["timestamp"].as_i64().unwrap(),
+                b["nonce"].as_str().unwrap(),
+                b["version"].as_u64().unwrap() as u32,
+                &hex::decode(b["pubkey"].as_str().unwrap()).unwrap(),
+                Some(&hex::decode(b["kem_pubkey"].as_str().unwrap()).unwrap()),
+            );
+            let prefixed = format!("\x19Ethereum Signed Message:\n{}{}", message.len(), message);
+            let sig = hex::decode(b["request_signature"].as_str().unwrap()).unwrap();
+            let signer = VerifyingKey::recover_from_prehash(
+                &Keccak256::digest(prefixed.as_bytes()),
+                &Signature::from_slice(&sig[..64]).unwrap(),
+                RecoveryId::try_from(sig[64] % 27).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(&signer, key.verifying_key());
+            assert_eq!(b["material"], "0xAB01", "material is forwarded verbatim");
+        }
+    }
+
+    #[test]
+    fn the_kem_offer_message_matches_the_kms() {
+        use sha2::Digest;
+        // 0g-kms envelope::consumer_kem_message builds the same string; the KMS rejects the
+        // ML-KEM key if the two ever differ.
+        let key = [7u8; 1184];
+        assert_eq!(
+            kem_offer_message(1700000000, &key),
+            format!(
+                "GetSecretResourceKem:1700000000:{}",
+                hex::encode(sha2::Sha256::digest(key))
+            )
+        );
     }
 
     #[tokio::test]
@@ -136,7 +400,7 @@ mod tests {
             &Default::default(),
         );
         let (result, answer) = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
             .await
             .unwrap();
 
@@ -146,6 +410,54 @@ mod tests {
             good_server.uri(),
             "the node that answered, not the first tried"
         );
+    }
+
+    #[tokio::test]
+    async fn with_require_hybrid_a_node_answering_in_ecies_is_skipped_for_the_next() {
+        // An older node first, answering in ECIES; then one answering hybrid.
+        let old = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "04cafebabe" })),
+            )
+            .mount(&old)
+            .await;
+        let hybrid = hex::encode([&tapp_common::hybrid_kem::MAGIC[..], &[1, 2, 3]].concat());
+        let new = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": hybrid })),
+            )
+            .mount(&new)
+            .await;
+
+        let nodes = vec![old.uri(), new.uri()];
+        let strict = KmsClient::new(nodes.clone(), &Default::default()).requiring_hybrid(true);
+        let (_, answer) = strict
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(answer.url, new.uri(), "the ECIES answer was passed over");
+
+        // Without the switch the first answer is taken, as before.
+        let lax = KmsClient::new(nodes, &Default::default());
+        let (_, answer) = lax
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(answer.url, old.uri());
+
+        // Only ECIES anywhere: refused, and the error says why.
+        let only_old = KmsClient::new(vec![old.uri()], &Default::default()).requiring_hybrid(true);
+        let e = only_old
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("require_hybrid"), "{e}");
     }
 
     #[tokio::test]
@@ -159,7 +471,7 @@ mod tests {
 
         let client = KmsClient::new(vec![server.uri()], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
             .await;
 
         assert!(result.is_err());
@@ -169,7 +481,7 @@ mod tests {
     async fn test_no_nodes_configured() {
         let client = KmsClient::new(vec![], &Default::default());
         let result = client
-            .get_encrypted_secret("myapp", 1234567890, "pubkey_hex", "sig_hex", "")
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
             .await;
 
         assert!(result.is_err());
@@ -184,19 +496,148 @@ struct KmsRequest<'a> {
     /// hex-encoded public key for ECIES encryption by KMS
     /// format depends on ecies feature: secp256k1=uncompressed 65 bytes, x25519=raw 32 bytes
     pubkey: String,
-    /// hex-encoded secp256k1 signature over "GetSecretResource:{timestamp}"
+    /// hex-encoded EIP-191 signature over "GetSecretResource:{timestamp}", for a KMS that
+    /// predates `request_signature`. It covers nothing else.
     signature: String,
+    /// hex-encoded EIP-191 signature over the whole request ([`full_request_message`]). A KMS
+    /// that has it ignores `signature` and takes the request once; one that predates it
+    /// ignores it.
+    request_signature: String,
+    /// Random hex, new for every request; part of `request_signature`.
+    nonce: String,
     /// optional hex-encoded derivation material, opaque — forwarded verbatim to
     /// KMS /app-key which binds it into the derived key alongside app_id.
     /// Omitted from the JSON body when empty so the request is byte-identical
     /// to the pre-material format (KMS then derives purely from app_id).
     #[serde(skip_serializing_if = "str::is_empty")]
     material: &'a str,
+    /// hex ML-KEM-768 public key for the KMS to encrypt to alongside `pubkey` (hybrid), and
+    /// the EIP-191 signature by the request key that vouches for it. Omitted when empty, so a
+    /// request without them is byte-identical to the older format; a KMS that predates them
+    /// ignores them and answers in ECIES.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    kem_pubkey: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    kem_signature: String,
+    /// Which key: 1, the BLS master's alone, or 2, the BLS master's and K's together (0g-kms
+    /// with version-2 keys). Omitted for 1, so such a request is byte-identical to the older
+    /// format. A KMS that predates it ignores it and answers 1, which the response says.
+    #[serde(skip_serializing_if = "is_version_1")]
+    version: u32,
+}
+
+fn is_version_1(v: &u32) -> bool {
+    *v == 1
+}
+
+/// What a version-2 key is sealed as, instead of `hybrid_kem::CONTEXT_KMS_APP_KEY`; must match
+/// 0g-kms `kmaster::CONTEXT_KMS_APP_KEY_V2`. The response's version is in the clear, and a KMS
+/// that predates `request_signature` checks no signature over the request's, so this is what
+/// shows an answer really is version 2: a version-1 key passed off as one by someone on the path
+/// was sealed under the other context and does not open. Kept out of `hybrid_kem`, which stays byte-identical to the KMS's copy.
+pub const CONTEXT_KMS_APP_KEY_V2: &[u8] = b"0g-kms/app-key/v2";
+
+/// One /app-key request, before it is signed. [`KmsClient::get_encrypted_secret`] signs it anew
+/// for every attempt: a KMS takes a request signed in full once only, and a retry is another
+/// request.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRequest<'a> {
+    pub app_id: &'a str,
+    /// The secp256k1 key the answer is sealed to: the request key's own, 65 bytes uncompressed
+    /// (the KMS refuses any other).
+    pub pubkey: &'a [u8],
+    /// Hex derivation material, forwarded verbatim; empty for none.
+    pub material: &'a str,
+    /// An ML-KEM key the answer is to be sealed to as well (hybrid); `None` for ECIES.
+    pub kem_public_key: Option<&'a [u8]>,
+    /// 1, the BLS master's key alone, or 2, the BLS master's and K's together.
+    pub key_version: u32,
+}
+
+/// Signs a message with the request key: EIP-191 personal_sign, 65 bytes r ‖ s ‖ v.
+pub type Sign<'a> = &'a (dyn Fn(&[u8]) -> Result<Vec<u8>> + Send + Sync);
+
+/// What the request key signs over the whole request (0g-kms `app_request::message_v2`): every
+/// field the answer depends on, and a nonce so no two requests sign the same text. `app_id` is
+/// last, as the one field that may contain ':'.
+pub fn full_request_message(
+    app_id: &str,
+    material: &[u8],
+    timestamp: i64,
+    nonce: &str,
+    key_version: u32,
+    pubkey: &[u8],
+    kem_public_key: Option<&[u8]>,
+) -> String {
+    let kem_sha256 = kem_public_key
+        .map(|k| hex::encode(tapp_common::hybrid_kem::kem_public_key_digest(k)))
+        .unwrap_or_default();
+    format!(
+        "GetSecretResource:v2:{timestamp}:{nonce}:{key_version}:{}:{}:{kem_sha256}:{app_id}",
+        hex::encode(material),
+        hex::encode(pubkey),
+    )
+}
+
+impl KeyRequest<'_> {
+    /// The request as sent, signed now: over the whole of it, and — for a KMS that predates
+    /// that — over its timestamp alone, with the ML-KEM key vouched for separately.
+    fn signed(&self, sign: Sign<'_>) -> Result<KmsRequest<'_>> {
+        let timestamp = chrono::Utc::now().timestamp();
+        let nonce = hex::encode(rand::random::<[u8; 16]>());
+        let material = hex::decode(self.material.trim_start_matches("0x"))
+            .map_err(|_| anyhow!("material is not hex"))?;
+        let signature = sign(format!("GetSecretResource:{timestamp}").as_bytes())?;
+        let request_signature = sign(
+            full_request_message(
+                self.app_id,
+                &material,
+                timestamp,
+                &nonce,
+                self.key_version,
+                self.pubkey,
+                self.kem_public_key,
+            )
+            .as_bytes(),
+        )?;
+        let (kem_pubkey, kem_signature) = match self.kem_public_key {
+            Some(k) => (
+                hex::encode(k),
+                hex::encode(sign(kem_offer_message(timestamp, k).as_bytes())?),
+            ),
+            None => (String::new(), String::new()),
+        };
+        Ok(KmsRequest {
+            app_id: self.app_id,
+            timestamp,
+            pubkey: hex::encode(self.pubkey),
+            signature: hex::encode(signature),
+            request_signature: hex::encode(request_signature),
+            nonce,
+            material: self.material,
+            kem_pubkey,
+            kem_signature,
+            version: self.key_version,
+        })
+    }
+}
+
+/// What the request key signs (EIP-191) to vouch for the ML-KEM key it offers. Must match
+/// 0g-kms `envelope::consumer_kem_message`.
+pub fn kem_offer_message(timestamp: i64, kem_public_key: &[u8]) -> String {
+    format!(
+        "GetSecretResourceKem:{}:{}",
+        timestamp,
+        hex::encode(tapp_common::hybrid_kem::kem_public_key_digest(kem_public_key))
+    )
 }
 
 #[derive(Deserialize)]
 struct KmsResponse {
-    encrypted_secret: String, // hex-encoded ECIES ciphertext
+    encrypted_secret: String, // hex-encoded ciphertext, hybrid or ECIES
+    /// The key's version; absent from a KMS that predates versions, whose keys are all 1.
+    #[serde(default)]
+    version: Option<u32>,
 }
 
 #[cfg(test)]
@@ -324,13 +765,6 @@ mod onchain_visibility_tests {
         );
         // And it is a different budget from the node-error retries, which are seconds.
         assert!(d.onchain_wait_ms > d.max_delay_ms);
-        // Signed once, retried with that signature: past the KMS's 300s timestamp tolerance
-        // the last attempts would fail on an expired signature, not on visibility.
-        assert!(
-            d.onchain_wait_ms <= 270_000,
-            "onchain_wait_ms is {}ms; it must leave room under the KMS's 300s timestamp tolerance",
-            d.onchain_wait_ms
-        );
     }
 }
 
@@ -473,6 +907,9 @@ pub struct KmsClient {
     /// told which verifier to believe cannot invent one — but it is the weaker mode and
     /// says so in the logs.
     pins: Option<tokio::sync::Mutex<PinSource>>,
+    /// `[kbs] require_hybrid`: refuse an answer in ECIES alone. A node that gives one is
+    /// skipped for the next; the caller, which holds the keys to open the answer, checks again.
+    require_hybrid: bool,
 }
 
 /// Who answered a key request, and whether the connection to it was checked against
@@ -577,7 +1014,18 @@ impl KmsClient {
             max_delay_ms: retry.max_delay_ms,
             onchain_wait_ms: retry.onchain_wait_ms,
             pins: None,
+            require_hybrid: false,
         }
+    }
+
+    /// Refuse an answer that is not hybrid-encrypted (`[kbs] require_hybrid`).
+    pub fn requiring_hybrid(mut self, on: bool) -> Self {
+        self.require_hybrid = on;
+        self
+    }
+
+    pub fn require_hybrid(&self) -> bool {
+        self.require_hybrid
     }
 
     /// Verify KMS nodes against the keys `scan_url` attests for `kms_app_id`.
@@ -682,20 +1130,15 @@ impl KmsClient {
     /// through untouched and still fails as fast as it did before.
     pub async fn get_encrypted_secret(
         &self,
-        app_id: &str,
-        timestamp: i64,
-        pubkey_hex: &str,
-        signature_hex: &str,
-        material: &str,
+        request: &KeyRequest<'_>,
+        sign: Sign<'_>,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
+        let app_id = request.app_id;
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(self.onchain_wait_ms);
         let mut delay = std::time::Duration::from_secs(5);
         loop {
-            match self
-                .get_encrypted_secret_once(app_id, timestamp, pubkey_hex, signature_hex, material)
-                .await
-            {
+            match self.get_encrypted_secret_once(request, sign).await {
                 Ok(v) => return Ok(v),
                 Err(e) if e.downcast_ref::<NotOnChainYet>().is_some() => {
                     let what = e
@@ -735,19 +1178,10 @@ impl KmsClient {
 
     async fn get_encrypted_secret_once(
         &self,
-        app_id: &str,
-        timestamp: i64,
-        pubkey_hex: &str,
-        signature_hex: &str,
-        material: &str,
+        request: &KeyRequest<'_>,
+        sign: Sign<'_>,
     ) -> Result<(Vec<u8>, KmsAnswer)> {
-        let req = KmsRequest {
-            app_id,
-            timestamp,
-            pubkey: pubkey_hex.to_string(),
-            signature: signature_hex.to_string(),
-            material,
-        };
+        let (app_id, key_version) = (request.app_id, request.key_version);
 
         let mut last_err = anyhow!("no KMS nodes configured");
         for url in &self.node_urls {
@@ -770,14 +1204,42 @@ impl KmsClient {
 
             let mut attempt = 0usize;
             loop {
+                // Signed for this attempt: a KMS that took the last one, even if it then
+                // failed, would refuse it again as a replay.
+                let req = request.signed(sign)?;
                 match client.post(&endpoint).json(&req).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         let body: KmsResponse = resp
                             .json()
                             .await
                             .map_err(|e| anyhow!("KMS {} invalid response: {}", url, e))?;
+                        // A node that predates versions answers version 1 whatever was asked:
+                        // in a cluster part-way through an upgrade, another node may not.
+                        let answered = body.version.unwrap_or(1);
+                        if answered != key_version {
+                            last_err = anyhow!(
+                                "KMS {} answered a version-{} key to a request for version {} \
+                                 (it predates version-2 keys)",
+                                url,
+                                answered,
+                                key_version
+                            );
+                            tracing::warn!(url = %url, answered, key_version, "KMS answered another key version, skipping node");
+                            break;
+                        }
                         let bytes = hex::decode(body.encrypted_secret.trim_start_matches("0x"))
                             .map_err(|e| anyhow!("KMS {} invalid hex: {}", url, e))?;
+                        // `[kbs] require_hybrid`: an answer in ECIES alone is this node's (one
+                        // that predates hybrid, or one pushed back to ECIES on the way), not the
+                        // cluster's, so another node is asked. The caller checks again.
+                        if self.require_hybrid && !tapp_common::hybrid_kem::is_hybrid(&bytes) {
+                            last_err = anyhow!(
+                                "KMS {} answered in ECIES alone, and [kbs] require_hybrid is on",
+                                url
+                            );
+                            tracing::warn!(url = %url, "KMS answered in ECIES alone, skipping node (require_hybrid)");
+                            break;
+                        }
                         // Pinned only means anything over TLS: to a plain-http node the same
                         // client sends the request with no handshake to check.
                         let tls =
