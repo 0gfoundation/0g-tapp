@@ -1042,13 +1042,15 @@ pub async fn establish_owner_at_startup(
         pm.set_owner(owner).await;
 
         if needs_measurement {
-            if let Err(e) = pm.persist_owner().await {
-                tracing::warn!(error = %e, "Failed to persist owner at startup");
-            }
+            // The config before the owner: a process restarted between the two finds an
+            // owner to resume only once its config is there to resume with it.
             if let Some((path, claimed)) = claimed_config {
                 if let Err(e) = claimed.save(path) {
                     tracing::warn!(error = %e, path = %path.display(), "Failed to persist the configured claim's config");
                 }
+            }
+            if let Err(e) = pm.persist_owner().await {
+                tracing::warn!(error = %e, "Failed to persist owner at startup");
             }
         }
     }
@@ -2416,11 +2418,12 @@ impl TappService for TappServiceImpl {
             self.app_signers.clear().await;
         }
 
-        // Persist so a process restart within this boot cannot reopen the claim.
+        // Persist so a process restart within this boot cannot reopen the claim — the config
+        // first, so that one restarted between the two writes finds it with the owner.
+        self.persist_claimed_config().await;
         if let Err(e) = pm.persist_owner().await {
             tracing::warn!(error = %e, "Failed to persist claimed owner");
         }
-        self.persist_claimed_config().await;
 
         info!(
             owner = %owner,

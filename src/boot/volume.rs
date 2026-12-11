@@ -268,7 +268,7 @@ async fn is_mountpoint(dir: &str) -> TappResult<bool> {
 ///
 /// mkfs runs only on 2 with no such superblock. A volume this module has just formatted has its
 /// start zeroed (see [`ensure_luks`]); one whose formatting was interrupted before that holds
-/// pseudo-random bytes, which pass all three checks about once in 2^45.
+/// pseudo-random bytes, which pass all three checks about once in 2^76.
 async fn has_filesystem(dev: &str) -> TappResult<bool> {
     let path = dev.to_string();
     let magic = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
@@ -943,6 +943,25 @@ pub async fn ensure_mounted(app_id: &str, key: &[u8]) -> TappResult<()> {
     ensure_luks(app_id, &image_path(app_id), &mapper_name(app_id), key).await
 }
 
+/// The file a device-mapper mapping's loop device is backed by, as `losetup` names it — with
+/// " (deleted)" after it when that file has been unlinked.
+async fn mapping_backing_file(mapper: &str) -> TappResult<String> {
+    let status = run("cryptsetup", &["status", mapper], None).await?;
+    let status = String::from_utf8_lossy(&status);
+    let device = status
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("device:"))
+        .map(|d| d.trim().to_string())
+        .ok_or_else(|| err(format!("cryptsetup status {mapper} names no device")))?;
+    let back = run(
+        "losetup",
+        &["--list", "--noheadings", "--output", "BACK-FILE", &device],
+        None,
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&back).trim().to_string())
+}
+
 async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> TappResult<()> {
     let mount_point = super::manager::DockerComposeManager::get_app_dir(app_id).join("data");
     tokio::fs::create_dir_all(&mount_point)
@@ -977,6 +996,23 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
     // specially, and stays reproducible from the same KMS secret.
     let key_hex = hex::encode(key);
 
+    // A mapping already open under this name must be this image's: one left open on an image
+    // since deleted (or replaced) maps other data, which is not to be formatted, zeroed or
+    // mounted as this volume. Checked before anything is written.
+    let mapper_dev = PathBuf::from("/dev/mapper").join(mapper);
+    if mapper_dev.exists() {
+        let backing = mapping_backing_file(mapper).await?;
+        let ours = std::fs::canonicalize(img)
+            .map_err(|e| err(format!("cannot resolve {img_str}: {e}")))?;
+        if Path::new(&backing) != ours {
+            return Err(err(format!(
+                "{} is open on {backing}, not on {img_str}: close it before using this volume",
+                mapper_dev.display()
+            ))
+            .into());
+        }
+    }
+
     // State-based, not history-based: format if not LUKS, open if no mapper,
     // mkfs if no filesystem. Each test is what makes the whole sequence
     // resumable after a crash at any point.
@@ -1001,7 +1037,6 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
         info!(app_id, "LUKS-formatted volume image");
     }
 
-    let mapper_dev = PathBuf::from("/dev/mapper").join(mapper);
     let opened = !mapper_dev.exists();
     if formatted && !opened {
         // A mapping already open under this name maps something else than the image just

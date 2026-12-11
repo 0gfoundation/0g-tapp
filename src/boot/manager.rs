@@ -461,16 +461,13 @@ impl DockerComposeManager {
         // so output that does not parse is an error, not "no images": a measurement taken
         // over an empty answer would restate whatever was measured before.
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let images: Vec<ImageInfo> = if stdout.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(stdout.trim()).map_err(|e| {
-                DockerError::ContainerOperationFailed {
-                    operation: "docker_compose_images".to_string(),
-                    reason: format!("cannot parse docker compose images output: {e}"),
-                }
-            })?
-        };
+        // An app with no containers is `[]`; empty output is not an answer either.
+        let images: Vec<ImageInfo> = serde_json::from_str(stdout.trim()).map_err(|e| {
+            DockerError::ContainerOperationFailed {
+                operation: "docker_compose_images".to_string(),
+                reason: format!("cannot parse docker compose images output: {e}"),
+            }
+        })?;
 
         // Build map: service_name -> ContainerImageInfo
         let mut image_map = std::collections::BTreeMap::new();
