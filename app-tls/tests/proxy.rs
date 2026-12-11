@@ -700,6 +700,11 @@ async fn a_burst_of_evidence_requests_waits_its_turn_rather_than_failing() {
         delay: Duration::from_millis(300),
         ..FakeTapp::default()
     };
+    // Every connection here comes from one address; this is about the turns, not the share.
+    setup.evidence = EvidenceLimits {
+        per_client: 64,
+        ..EvidenceLimits::default()
+    };
     let app_tls = setup.start().await;
     // More clients than evidence may be produced at once, each asking once: no retry.
     let clients = (0..24).map(|_| {
@@ -712,6 +717,39 @@ async fn a_burst_of_evidence_requests_waits_its_turn_rather_than_failing() {
     for r in futures_join(clients).await {
         assert_eq!(r.unwrap(), StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn one_client_holds_at_most_its_share_of_evidence_turns() {
+    let (upstream, _) = app().await;
+    let mut setup = Setup::new(&upstream);
+    setup.tapp = FakeTapp {
+        delay: Duration::from_millis(500),
+        ..FakeTapp::default()
+    };
+    setup.evidence = EvidenceLimits {
+        per_client: 2,
+        ..EvidenceLimits::default()
+    };
+    let app_tls = setup.start().await;
+    // Three connections from one address, each asking once at the same time.
+    let asks = (0..3).map(|_| {
+        let url = app_tls.url.clone();
+        tokio::spawn(async move {
+            let mut c = client(&url).await;
+            ask_evidence_once(&mut c).await.0
+        })
+    });
+    let mut got: Vec<StatusCode> = futures_join(asks)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [StatusCode::OK, StatusCode::OK, StatusCode::SERVICE_UNAVAILABLE]
+    );
 }
 
 /// One evidence request, as sent: its status and Retry-After.

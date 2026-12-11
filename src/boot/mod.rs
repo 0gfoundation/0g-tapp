@@ -1362,8 +1362,9 @@ enable_eventlog = true
                     "Service started successfully"
                 );
 
-                // If image was pulled, update image hash
-                if pull_image {
+                // The image the service now runs, pulled or not: `up` recreates a container whose
+                // tag now names another local image, and the event must say which it runs.
+                {
                     match DockerComposeManager::get_service_image(&app_id, &service_name).await {
                         Ok(Some(new_image_hash)) => {
                             // Update AppInfo with new image hash

@@ -591,6 +591,24 @@ const AAEL_TAGGED_EVENT_ID: u32 = 0x4141454c;
 /// The event-log register index of RTMR3, where runtime events are extended (the attestation
 /// agent's PCR 17).
 const RTMR3_MR_INDEX: u32 = 4;
+
+impl TcgEvent<'_> {
+    /// An event the attestation agent wrote: tagged AAEL, whatever register index the log
+    /// gives it. The agent always extends RTMR3 (PCR 17), but logs the index only on its normal
+    /// path: an event it writes when recovering from a crash is logged under index 1.
+    fn is_aael(&self) -> bool {
+        self.event_type == EV_EVENT_TAG
+            && self.data.len() >= 8
+            && u32::from_le_bytes([self.data[0], self.data[1], self.data[2], self.data[3]])
+                == AAEL_TAGGED_EVENT_ID
+    }
+
+    /// Whether this event was extended into RTMR3: logged under its index, or written by the
+    /// attestation agent.
+    fn in_rtmr3(&self) -> bool {
+        self.event_type != EV_NO_ACTION && (self.mr == RTMR3_MR_INDEX || self.is_aael())
+    }
+}
 const TPM_ALG_SHA384: u16 = 0xc;
 
 /// One event of a TCG2 (crypto-agile) event log.
@@ -649,22 +667,21 @@ fn tcg_events(log: &[u8]) -> Vec<TcgEvent<'_>> {
     out
 }
 
-/// The text of every `tapp.0g.com …` event in the log that the attestation agent wrote to
-/// RTMR3 (its tag, its register) and whose SHA-384 digest is that of its own bytes. That RTMR3
-/// was extended with exactly these digests is [`rtmr3_replays`]'s to say. Anything else that
-/// claims to be a tapp event — after the end of the log, under another tag or register, or
-/// with a digest of something else — is not read.
+/// The text of every `tapp.0g.com …` event in the log that the attestation agent wrote (its
+/// tag; it extends RTMR3) and whose SHA-384 digest is that of its own bytes. That RTMR3 was
+/// extended with exactly these digests is [`rtmr3_replays`]'s to say. Anything else that claims
+/// to be a tapp event — after the end of the log, under another tag, or with a digest of
+/// something else — is not read.
 fn tapp_texts(log: &[u8]) -> Vec<&str> {
     use sha2::{Digest, Sha384};
     tcg_events(log)
         .into_iter()
         .filter_map(|e| {
-            if e.mr != RTMR3_MR_INDEX || e.event_type != EV_EVENT_TAG || e.data.len() < 8 {
+            if !e.is_aael() {
                 return None;
             }
-            let tag = u32::from_le_bytes([e.data[0], e.data[1], e.data[2], e.data[3]]);
             let size = u32::from_le_bytes([e.data[4], e.data[5], e.data[6], e.data[7]]) as usize;
-            if tag != AAEL_TAGGED_EVENT_ID || size != e.data.len() - 8 {
+            if size != e.data.len() - 8 {
                 return None;
             }
             // The attestation agent extends SHA-384 of the whole tagged event.
@@ -688,7 +705,7 @@ pub(crate) fn rtmr3_replays(cc_eventlog_b64: &str, quote_b64: &str) -> Result<()
         .map_err(|e| anyhow!("eventlog b64: {}", e))?;
     let mut rtmr = [0u8; 48];
     for e in tcg_events(&log) {
-        if e.mr != RTMR3_MR_INDEX || e.event_type == EV_NO_ACTION {
+        if !e.in_rtmr3() {
             continue;
         }
         let digest = e
@@ -711,27 +728,36 @@ pub(crate) fn rtmr3_replays(cc_eventlog_b64: &str, quote_b64: &str) -> Result<()
     }
 }
 
-/// Parse the cc_eventlog (TCG2) and return the latest successful `start_app` measurement
-/// for `app_id` (from the `tapp.0g.com start_app {…}` EV_EVENT_TAG runtime events).
+/// What `app_id` runs now, as the event log measured it: the state of its last successful
+/// `start_app` or `start_service` — each states the app's compose, volumes and every service's
+/// image, so a service restarted on another image shows here — or `None` once a successful
+/// `stop_app` follows.
 fn latest_successful_start(cc_eventlog_b64: &str, app_id: &str) -> Result<Option<StartAppMeasure>> {
     let log = B64
         .decode(cc_eventlog_b64)
         .map_err(|e| anyhow!("eventlog b64: {}", e))?;
     let mut last: Option<StartAppMeasure> = None;
     for text in tapp_texts(&log) {
-        let Some(payload) = text.strip_prefix("tapp.0g.com start_app ") else {
+        let Some((op, payload)) = ["start_app", "start_service", "stop_app"]
+            .into_iter()
+            .find_map(|op| {
+                text.strip_prefix(&format!("tapp.0g.com {op} "))
+                    .map(|p| (op, p))
+            })
+        else {
             continue;
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
-        if v["app_id"].as_str() == Some(app_id) && v["result"].as_str() == Some("success") {
-            last = Some(StartAppMeasure {
-                compose_hash: v["compose_hash"].as_str().unwrap_or("").to_string(),
-                volumes_hash: json_str_map(&v["volumes_hash"]),
-                image_hash: json_str_map(&v["image_hash"]),
-            });
+        if v["app_id"].as_str() != Some(app_id) || v["result"].as_str() != Some("success") {
+            continue;
         }
+        last = (op != "stop_app").then(|| StartAppMeasure {
+            compose_hash: v["compose_hash"].as_str().unwrap_or("").to_string(),
+            volumes_hash: json_str_map(&v["volumes_hash"]),
+            image_hash: json_str_map(&v["image_hash"]),
+        });
     }
     Ok(last)
 }
@@ -744,12 +770,20 @@ fn latest_successful_start(cc_eventlog_b64: &str, app_id: &str) -> Result<Option
 fn eventlog_claim_config_owner(cc_eventlog_b64: &str) -> Result<Option<String>> {
     let log = B64.decode(cc_eventlog_b64).map_err(|e| anyhow!("eventlog b64: {}", e))?;
     let mut owners: Vec<String> = Vec::new();
+    let mut claimed = false;
     for text in tapp_texts(&log) {
         // A resumed claim states the owner a restarted process took over: it must be the one
-        // claimed, or the state file was changed in between.
-        let payload = text
-            .strip_prefix("tapp.0g.com claim_config ")
-            .or_else(|| text.strip_prefix("tapp.0g.com claim_resumed "));
+        // claimed, or the state file was changed in between. And there must have been a claim:
+        // the state lives on tmpfs, so one this boot's log never made came from somewhere else.
+        let resumed = text.strip_prefix("tapp.0g.com claim_resumed ");
+        if resumed.is_some() && !claimed {
+            return Err(anyhow!(
+                "a claim was resumed that this boot's event log never made (claim_resumed before any claim_config)"
+            ));
+        }
+        let config = text.strip_prefix("tapp.0g.com claim_config ");
+        claimed |= config.is_some();
+        let payload = config.or(resumed);
         if let Some(payload) = payload {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
                 if let Some(owner) = v["owner"].as_str() {
@@ -1425,6 +1459,10 @@ pub enum ConnectionBinding {
     /// node's own evidence on the same connection, and that did not vouch for it
     /// ([`DirectVerdict::vouches_for_its_apps`]).
     NodeUnattested,
+    /// As [`Self::NodeUnattested`], but the node's own evidence names this connection and
+    /// passes everything except that its boot chain was not checked against reference values
+    /// (they could not be fetched): whether it runs a published image is unknown, not wrong.
+    NodeUnchecked,
 }
 
 /// What evidence's `runtime_data` says about the connection it names (`app: None`: there is
@@ -1523,6 +1561,11 @@ impl ConnectionBinding {
             Self::NodeUnattested => Some(
                 "tapp-server's own evidence on this connection does not show a published, non-dev \
                  image at the other end, so nothing says the app's evidence is its own",
+            ),
+            Self::NodeUnchecked => Some(
+                "tapp-server's own evidence names this connection, but its boot chain was not \
+                 checked against reference values, so whether the app's evidence is its own is \
+                 not known",
             ),
         }
     }
@@ -1835,7 +1878,7 @@ pub async fn verify_node_direct(
             .max_decoding_message_size(MAX_EVIDENCE_LEN);
         let raw = fetch_evidence_on(client, app_id, &nonce).await?;
         let ours = Some(&bound.connection);
-        return evaluate_direct(
+        let mut v = evaluate_direct(
             server,
             app_id,
             &raw,
@@ -1844,11 +1887,36 @@ pub async fn verify_node_direct(
             KeyOf::Node(node_key),
             check,
         )
-        .await;
+        .await?;
+        if v.connection == ConnectionBinding::NodeUnattested {
+            v.connection = why_node_unattested(&node);
+        }
+        return Ok(v);
     }
     let nonce = fresh_nonce();
     let raw = fetch_evidence(server, app_id, &nonce).await?;
     evaluate_direct(server, app_id, &raw, &nonce, None, KeyOf::Evidence, check).await
+}
+
+/// What an app's evidence over tapp-server's listener is, when the node's own evidence on the
+/// same connection does not vouch for it: a node that names no connection at all predates the
+/// binding ([`ConnectionBinding::Absent`]); one that names another connection was relayed
+/// ([`ConnectionBinding::Mismatch`]); one that names this one and lacks only a boot-chain check
+/// is [`ConnectionBinding::NodeUnchecked`]; anything else — a dev or unpublished image, a
+/// failing platform, a log that does not replay — stays [`ConnectionBinding::NodeUnattested`].
+fn why_node_unattested(node: &DirectVerdict) -> ConnectionBinding {
+    match node.connection {
+        ConnectionBinding::Absent => ConnectionBinding::Absent,
+        ConnectionBinding::Bound
+            if node.names_its_peer()
+                && matches!(node.boot_chain, crate::refvalues::BootChain::NotChecked)
+                && unattested_by(node.replay_ok, &node.platform(), &node.boot_chain).is_none() =>
+        {
+            ConnectionBinding::NodeUnchecked
+        }
+        ConnectionBinding::Bound => ConnectionBinding::NodeUnattested,
+        _ => ConnectionBinding::Mismatch,
+    }
 }
 
 /// Whose TLS key a bound connection must have been made with, for evidence to be bound to it.
@@ -2280,7 +2348,7 @@ async fn evaluate_node(
                 .collect();
             v.image_ok = ev_imgs == app.images;
         }
-        Ok(None) => v.note = format!("{}no successful start_app in eventlog", v.note),
+        Ok(None) => v.note = format!("{}the app is not running per the eventlog (no successful start_app/start_service since its last stop)", v.note),
         Err(e) => v.note = format!("{}eventlog parse: {}", v.note, e),
     }
 
@@ -3120,6 +3188,20 @@ mod resumed_claim_tests {
     }
 
     #[test]
+    fn a_resumed_claim_with_no_claim_before_it_fails_the_owner_check() {
+        let log = log_of(&[ev("claim_resumed", "0xa", "https://s1")]);
+        assert!(eventlog_claim_config_owner(&log).is_err());
+        let log = log_of(&[
+            ev("claim_config", "0xa", "https://s1"),
+            ev("claim_resumed", "0xa", "https://s1"),
+        ]);
+        assert_eq!(
+            eventlog_claim_config_owner(&log).unwrap(),
+            Some("0xa".into())
+        );
+    }
+
+    #[test]
     fn a_resume_that_repeats_the_state_is_not_a_finding() {
         let log = log_of(&[ev("claim_config", "0xa", "https://s1"), ev("claim_resumed", "0xa", "https://s1")]);
         let a = eventlog_trust_anchors(&log).unwrap().unwrap();
@@ -3207,7 +3289,10 @@ mod resumed_claim_tests {
 
 #[cfg(test)]
 mod connection_binding_tests {
-    use super::{AsTrust, AttestedConnection, ConnectionBinding, DirectVerdict, NodeVerdict};
+    use super::{
+        why_node_unattested, AsTrust, AttestedConnection, ConnectionBinding, DirectVerdict,
+        NodeVerdict,
+    };
     use crate::bound_tls::{Connection, Exporter};
     use crate::refvalues::BootChain;
 
@@ -3262,14 +3347,49 @@ mod connection_binding_tests {
         v
     }
 
-    const NOT_BOUND: [ConnectionBinding; 6] = [
+    const NOT_BOUND: [ConnectionBinding; 7] = [
         ConnectionBinding::NotChecked,
         ConnectionBinding::Absent,
         ConnectionBinding::Mismatch,
         ConnectionBinding::OtherApp,
         ConnectionBinding::OtherKey,
         ConnectionBinding::NodeUnattested,
+        ConnectionBinding::NodeUnchecked,
     ];
+
+    #[test]
+    fn an_app_over_a_node_that_does_not_vouch_fails_unless_only_the_boot_chain_is_unknown() {
+        // A node that names no connection predates the binding: an older server.
+        assert_eq!(
+            why_node_unattested(&verdict(ConnectionBinding::Absent)),
+            ConnectionBinding::Absent
+        );
+        // One that names another connection, app or key was relayed.
+        for c in [
+            ConnectionBinding::Mismatch,
+            ConnectionBinding::OtherApp,
+            ConnectionBinding::OtherKey,
+        ] {
+            assert_eq!(
+                why_node_unattested(&verdict(c)),
+                ConnectionBinding::Mismatch,
+                "{c:?}"
+            );
+        }
+        // Bound, and only the boot chain unchecked: unknown, not wrong.
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.boot_chain = BootChain::NotChecked;
+        assert_eq!(why_node_unattested(&v), ConnectionBinding::NodeUnchecked);
+        // Bound, but a dev image, or more than the boot chain missing: fails.
+        let mut dev = verdict(ConnectionBinding::Bound);
+        dev.boot_chain = BootChain::Matched("uki/v0.10.0/dev.json".into());
+        assert_eq!(why_node_unattested(&dev), ConnectionBinding::NodeUnattested);
+        let mut v = verdict(ConnectionBinding::Bound);
+        v.boot_chain = BootChain::NotChecked;
+        v.replay_ok = false;
+        assert_eq!(why_node_unattested(&v), ConnectionBinding::NodeUnattested);
+        assert!(ConnectionBinding::NodeUnchecked.problem().is_some());
+    }
 
     #[test]
     fn evidence_names_its_peer_by_a_verified_quote_whatever_the_image() {
@@ -3694,6 +3814,19 @@ mod event_log_tests {
     }
 
     #[test]
+    fn a_service_restarted_on_another_image_is_what_the_app_runs() {
+        let started = r#"tapp.0g.com start_app {"app_id":"a","result":"success","compose_hash":"c","image_hash":{"web":"sha256:registered"}}"#;
+        let swapped = r#"tapp.0g.com start_service {"app_id":"a","result":"success","compose_hash":"c","image_hash":{"web":"sha256:other"}}"#;
+        let (log, _) = aa_event_log_for_tests(&[started.into(), swapped.into()]);
+        let now = latest_successful_start(&log, "a").unwrap().unwrap();
+        assert_eq!(now.image_hash["web"], "sha256:other");
+        // Stopped: nothing runs.
+        let stopped = r#"tapp.0g.com stop_app {"app_id":"a","result":"success"}"#;
+        let (log, _) = aa_event_log_for_tests(&[started.into(), stopped.into()]);
+        assert!(latest_successful_start(&log, "a").unwrap().is_none());
+    }
+
+    #[test]
     fn nothing_after_the_end_marker_is_read() {
         let (log, rtmr3) = aa_event_log_for_tests(&[start("real")]);
         let mut tail = vec![0xff; 8];
@@ -3731,6 +3864,33 @@ mod event_log_tests {
                 .compose_hash,
             "real"
         );
+    }
+
+    #[test]
+    fn an_agent_event_logged_under_index_1_counts_in_rtmr3() {
+        use sha2::{Digest, Sha384};
+        // What the agent writes when recovering from a crash: extended into RTMR3, logged
+        // under index 1.
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("first")]);
+        let mut raw = raw_event(&start("recovered"), AAEL_TAGGED_EVENT_ID, None);
+        raw[..4].copy_from_slice(&1u32.to_le_bytes());
+        let digest = &raw[14..14 + 48];
+        let mut h = Sha384::new();
+        h.update(rtmr3);
+        h.update(digest);
+        let mut extended = [0u8; 48];
+        extended.copy_from_slice(&h.finalize());
+        let log = with_bytes(&log, &raw);
+        assert!(rtmr3_replays(&log, &quote(&extended)).is_ok());
+        assert_eq!(
+            latest_successful_start(&log, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "recovered"
+        );
+        // Not extended into RTMR3: the replay fails, so it is not believed.
+        assert!(rtmr3_replays(&log, &quote(&rtmr3)).is_err());
     }
 
     #[test]

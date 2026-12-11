@@ -236,11 +236,50 @@ async fn quiet_success(program: &str, args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `dev` holds a filesystem, by blkid's exit code: 0 yes, 2 nothing found. Anything
-/// else — another code, or blkid not running at all — is an error, never a "no".
+/// Whether `dir` is a mount point, by `mountpoint`'s exit code: 0 yes, 32 no. Anything else —
+/// another code, or the tool not running — is an error, never a "no": a stop that took a
+/// failure for "not mounted" would go on to delete the app directory, and with it everything
+/// in the volume still mounted inside it.
+async fn is_mountpoint(dir: &str) -> TappResult<bool> {
+    if !Path::new(dir).exists() {
+        return Ok(false);
+    }
+    let status = Command::new(resolve("mountpoint"))
+        .args(["-q", dir])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|e| err(format!("cannot run mountpoint on {dir}: {e}")))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(32) => Ok(false),
+        other => Err(err(format!("mountpoint on {dir} failed ({other:?})")).into()),
+    }
+}
+
+/// Whether `dev` holds a filesystem. mkfs follows a "no", so a "no" has to be known, never a
+/// failure taken for one: the ext4 superblock's magic is read from the device itself (a read
+/// error is an error), and failing that, blkid's low-level probe, which uncached says 0 for a
+/// signature, 2 for none, and 8 for two that conflict. Anything but 2 keeps mkfs away.
 async fn has_filesystem(dev: &str) -> TappResult<bool> {
+    let path = dev.to_string();
+    let ext4 = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(&path)?;
+        f.seek(SeekFrom::Start(1080))?;
+        let mut magic = [0u8; 2];
+        f.read_exact(&mut magic)?;
+        Ok(magic == [0x53, 0xEF])
+    })
+    .await
+    .map_err(|e| err(format!("reading {dev}: {e}")))?
+    .map_err(|e| err(format!("cannot read {dev}: {e}")))?;
+    if ext4 {
+        return Ok(true);
+    }
     let status = Command::new(resolve("blkid"))
-        .arg(dev)
+        .args(["-p", dev])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -250,7 +289,7 @@ async fn has_filesystem(dev: &str) -> TappResult<bool> {
         Some(0) => Ok(true),
         Some(2) => Ok(false),
         other => Err(err(format!(
-            "blkid on {dev} failed ({other:?}): not formatting it"
+            "blkid -p on {dev} failed ({other:?}): not formatting it"
         ))
         .into()),
     }
@@ -434,6 +473,18 @@ async fn is_luks(img: &Path) -> TappResult<bool> {
     Ok(luks_header(img).await?.is_some())
 }
 
+/// Whether `older` was modified after `newer` last changed. A move's version-1 image is only
+/// read once its copy starts, and the version-2 image's change time is at least the rename that
+/// completed the move, so a version-1 image modified later was written to after the move.
+fn written_after(older: &Path, newer: &Path) -> TappResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = |p: &Path| {
+        std::fs::metadata(p).map_err(|e| err(format!("cannot stat {}: {e}", p.display())))
+    };
+    let (o, n) = (meta(older)?, meta(newer)?);
+    Ok((o.mtime(), o.mtime_nsec()) > (n.ctime(), n.ctime_nsec()))
+}
+
 /// The label a version-2 volume made by a move carries: which version-1 volume (by its LUKS
 /// UUID) its data came from. That one, and only that one, may be deleted beside it.
 fn moved_from_label(v1_uuid: &str) -> String {
@@ -465,7 +516,7 @@ async fn close_mapper(mapper: &str) -> TappResult<()> {
 
 async fn unmount_if_mounted(dir: &Path) -> TappResult<()> {
     let dir_str = dir.to_string_lossy().to_string();
-    if quiet_success("mountpoint", &["-q", &dir_str]).await {
+    if is_mountpoint(&dir_str).await? {
         run("umount", &[&dir_str], None).await?;
     }
     Ok(())
@@ -572,7 +623,7 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
 
     // A tapp-server restarted under a running app: leave the volume as it is (its files may be
     // open), but still ask for its key, which is what admits the start.
-    if quiet_success("mountpoint", &["-q", &mount_point_str]).await {
+    if is_mountpoint(&mount_point_str).await? {
         let version = mounted_version(app_id, &mount_point_str).await;
         volume_key(keys, version).await?;
         info!(app_id, version, "encrypted volume already mounted");
@@ -603,8 +654,25 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
         let retire = match luks_header(&v1.img).await? {
             // No header: a creation interrupted before its format, holding nothing.
             None => v1.img.exists(),
-            // A move that stopped after the version-2 volume was complete.
-            Some(h) if v2_header.label == moved_from_label(&h.uuid) => true,
+            // A move that stopped after the version-2 volume was complete — unless the image
+            // was written after the move: a tapp-server < 0.12.0 run in between knows only
+            // `<app_id>.img` and may have opened it, and what the app wrote there is not in
+            // the version-2 volume.
+            Some(h) if v2_header.label == moved_from_label(&h.uuid) => {
+                if written_after(&v1.img, &v2.img)? {
+                    return Err(err(format!(
+                        "app {app_id}: {} (version 1) was written after it was moved to {} \
+                         (version 2), so it holds data the version-2 volume does not. Neither \
+                         is opened or deleted. Decide which holds the data to keep; deleting {} \
+                         starts the app on the version-2 volume.",
+                        v1.img.display(),
+                        v2.img.display(),
+                        v1.img.display(),
+                    ))
+                    .into());
+                }
+                true
+            }
             Some(h) => {
                 return Err(err(format!(
                     "app {app_id} has two encrypted volumes: {} (version 2) and {} (version 1, \
@@ -857,7 +925,7 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
         .map_err(|e| err(format!("failed to create {}: {e}", mount_point.display())))?;
     let mount_point_str = mount_point.to_string_lossy().to_string();
 
-    if quiet_success("mountpoint", &["-q", &mount_point_str]).await {
+    if is_mountpoint(&mount_point_str).await? {
         info!(app_id, "encrypted volume already mounted");
         return Ok(());
     }
@@ -1088,7 +1156,7 @@ pub async fn ensure_ram(app_id: &str) -> TappResult<()> {
 pub async fn unmount(app_id: &str) -> TappResult<()> {
     let mount_point = super::manager::DockerComposeManager::get_app_dir(app_id).join("data");
     let mount_point_str = mount_point.to_string_lossy().to_string();
-    if quiet_success("mountpoint", &["-q", &mount_point_str]).await {
+    if is_mountpoint(&mount_point_str).await? {
         run("umount", &[&mount_point_str], None).await?;
         info!(app_id, "encrypted volume unmounted (mapping stays open)");
     }

@@ -2876,9 +2876,9 @@ fn print_connection_binding(
     let line = match (c, c.problem()) {
         (ConnectionBinding::NotChecked, _) => return,
         (_, None) => "✓ the evidence names this TLS 1.3 connection".to_string(),
-        // Older servers, or a node whose own evidence cannot vouch for its apps': not a
-        // failure, but nothing more than the TLS key ties the TEE to the endpoint.
-        (ConnectionBinding::Absent | ConnectionBinding::NodeUnattested, Some(why)) => {
+        // Older servers, or a node whose boot chain could not be checked: not a failure, but
+        // nothing more than the TLS key ties the TEE to the endpoint.
+        (ConnectionBinding::Absent | ConnectionBinding::NodeUnchecked, Some(why)) => {
             format!("- {why}")
         }
         (_, Some(why)) => format!("✗ {why}"),
@@ -3447,20 +3447,21 @@ async fn verify_app_cmd(
                 tapp_common::verify::ConnectionBinding::Mismatch
                     | tapp_common::verify::ConnectionBinding::OtherApp
                     | tapp_common::verify::ConnectionBinding::OtherKey
+                    | tapp_common::verify::ConnectionBinding::NodeUnattested
             )
             || !conflicts.is_empty()
             || kms_unrecorded
             || kms_freshness_failed
             || matches!(d.boot_chain, refvalues::BootChain::Unknown { .. })
             || matches!(platform, tapp_common::verify::Platform::Fail(_));
-        // A node whose own evidence cannot vouch for its apps' (tapp-server < 0.12.0, a dev
-        // image, reference values not fetched) leaves the binding unknown, not contradicted.
+        // A node that names this connection but whose boot chain could not be checked leaves
+        // the app's binding unknown, not contradicted.
         let warned = identity_warned
             || !as_trusted
             || kms_unchecked
             || matches!(
                 d.connection,
-                tapp_common::verify::ConnectionBinding::NodeUnattested
+                tapp_common::verify::ConnectionBinding::NodeUnchecked
             )
             || boot_chain_warns(&d.boot_chain)
             || matches!(platform, tapp_common::verify::Platform::Warn(_));

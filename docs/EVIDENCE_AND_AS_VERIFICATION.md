@@ -310,22 +310,49 @@ rtmr3       = qb["rtmr_3"]
 
 ### cc_eventlog (TCG2, SHA-384 throughout)
 
+Read it the way the AS does, and read only what the quote vouches for. Three rules, each of
+which closes a forgery that a plain walk to the end of the buffer lets through:
+
+- **Stop at the end marker.** The attestation agent ends the log with 8 bytes of `0xFF`; the
+  AS's parser stops at a header whose register index and type are all ones (or all zeros).
+  Bytes after it are never read by the AS — someone on the path can append a `start_app`
+  there.
+- **Take a tapp event only as the agent writes it:** type `EV_EVENT_TAG`, tag id `AAEL`
+  (`0x4141454c`), and a SHA-384 digest equal to SHA-384 of the whole tagged event data
+  (tag ‖ size ‖ text). An event retagged away from `AAEL` is one the AS no longer checks as a
+  tapp event.
+- **Replay RTMR3.** The SHA-384 digest of every event in RTMR3 — logged under register index 4,
+  or tagged `AAEL` (the agent always extends RTMR3, but logs an event it writes while recovering
+  from a crash under index 1) — extended in order (`rtmr = sha384(rtmr ‖ digest)` from 48 zero
+  bytes), must give the quote's RTMR3: `body[472:520]` behind the version's header. Then
+  everything read was measured, whatever any other parser makes of the bytes.
+
 ```python
-log = base64.b64decode(j['cc_eventlog']); ALG = {4:20, 0xb:32, 0xc:48, 0xd:64}
-o = 0; o += 8; o += 20; ds, = struct.unpack_from('<I', log, o); o += 4 + ds   # skip SpecID
-while o + 12 <= len(log):
-    pcr, et = struct.unpack_from('<II', log, o); o += 8
-    cnt,    = struct.unpack_from('<I', log, o);  o += 4
-    d384 = None
-    for _ in range(cnt):
-        alg, = struct.unpack_from('<H', log, o); o += 2
-        if alg == 0xc: d384 = log[o:o+ALG[alg]].hex()
-        o += ALG.get(alg, 48)
-    dl, = struct.unpack_from('<I', log, o); o += 4; data = log[o:o+dl]; o += dl
-    if et == 0x6 and dl >= 8:                                  # EV_EVENT_TAG: first 8 bytes are the tag header
-        text = data[8:8 + struct.unpack_from('<I', data, 4)[0]].decode('utf-8','replace')
-        # text = "<domain> <operation/key> <value>"
+def runtime_events(log_b64, quote_b64):
+    log = base64.b64decode(log_b64); ALG = {4:20, 0xb:32, 0xc:48, 0xd:64}
+    o = 8 + 20; ds, = struct.unpack_from('<I', log, o); o += 4 + ds          # skip SpecID
+    texts, rtmr = [], bytes(48)
+    while o + 12 <= len(log):
+        pcr, et, cnt = struct.unpack_from('<III', log, o)
+        if (pcr, et) in ((0xFFFFFFFF, 0xFFFFFFFF), (0, 0)): break             # end marker
+        o += 12; d384 = None
+        for _ in range(cnt):
+            alg, = struct.unpack_from('<H', log, o); n = ALG.get(alg, 48)
+            if alg == 0xc: d384 = log[o+2:o+2+n]
+            o += 2 + n
+        dl, = struct.unpack_from('<I', log, o); o += 4; data = log[o:o+dl]; o += dl
+        aael = et == 0x6 and len(data) >= 8 and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
+        if et == 0x3 or not (pcr == 4 or aael): continue                     # RTMR3 only; EV_NO_ACTION is not extended
+        rtmr = hashlib.sha384(rtmr + d384).digest()
+        if (aael and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
+                and hashlib.sha384(data).digest() == d384):
+            texts.append(data[8:].decode('utf-8', 'replace'))                # "<domain> <operation/key> <value>"
+    q = base64.b64decode(quote_b64); hdr = {4: 48, 5: 54}[struct.unpack_from('<H', q, 0)[0]]
+    return texts, q[hdr+472:hdr+520] == rtmr                                # use texts only if True
 ```
+
+`docs/verify_app.py` and tapp-cli (`tapp-common/src/verify.rs`, `tcg_events` / `tapp_texts` /
+`rtmr3_replays`) read it this way.
 
 ### Measurement matching rules (against AS reference values)
 
@@ -381,7 +408,7 @@ tapp.0g.com <operation> {"app_id","operation","result","error",
   "compose_hash","volumes_hash","image_hash","deployer","timestamp"}
 ```
 
-- For reconciliation, take **the last `start_app` with `result:"success"` and `compose_hash` == the on-chain composeHash**.
+- For reconciliation, take **what the app runs now**: the state of its last `start_app` or `start_service` with `result:"success"` (each states the compose, volumes and every service's image; `start_service` may have restarted a service on another image) — nothing, if a successful `stop_app` follows — and compare that with the chain. Taking the last `start_app` whose `compose_hash` matches the chain instead would pass a node whose app was since restarted on another compose or image.
 - Both success and failure are recorded (failure: `result:"failed"` + error text + empty `image_hash:{}`).
 - `docker_login` records `registry/username/signer/timestamp` (no password).
 - In tapp-server ≥0.11.1, successful `get_secret_resource` events carry canonical
@@ -402,7 +429,7 @@ tapp.0g.com <operation> {"app_id","operation","result","error",
 - Legacy snapshots may instead carry `address` and `public_key`, matching
   `runtime_data.kms_keys`, and may preserve the caller's original material spelling.
   Legacy TLS events have no `address`; current TLS identities reference a commitment.
-- Pattern: the first runtime event of each session lands on `pcrIndex=1`; subsequent ones land on `pcrIndex=4`.
+- Register index: the attestation agent logs its events under index 4 (RTMR3), except one it writes while recovering from a crash, which it logs under index 1 — it extends RTMR3 either way. Count every `AAEL` event in RTMR3 when replaying.
 
 ### Reading key-access events with EMPTY hashes (the restart window)
 
@@ -657,4 +684,4 @@ Input `app_id = 0g-agentic-id-attestor`, fully automatic (script in the appendix
    - `runtime_data.tls_public_key` (if present) == sha256 of the certificate public key obtained in the handshake;
    - `runtime_data.kms_keys` (if present), only from evidence that verified in full, including a replaying event log, a passing platform and a published production image (not a dev one): each address is its public key's; every node that lists a material lists the same address for it, and no node lists two; each listed key is named by a `get_secret_resource` event of this app, one of which has `kms_attested: true` and a `kms_url` of the cluster you trust;
    - compose/volumes/image hash == on-chain (per the §① encoding); MRTD/boot chain == AS reference values (cmdline is OR).
-5. In RTMR3, recognize cryptpilot (old images) + take the last successful start_app for the compose/image/volumes reconciliation + reconcile the `claim_config` owner.
+5. Replay RTMR3 from the log against the quote and read events only as above (end marker, `AAEL`, digest of the event's own bytes); then, in RTMR3, recognize cryptpilot (old images) + take what the app runs now — the state of its last successful `start_app` or `start_service` (each states every service's image; a successful `stop_app` after it means nothing runs) — for the compose/image/volumes reconciliation + reconcile the `claim_config` owner (claims naming different owners, or a `claim_resumed` with no `claim_config` before it, fail it).

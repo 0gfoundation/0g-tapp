@@ -218,8 +218,8 @@ How it differs from the sidecar recipe above:
     IPv6 one by its /64). Clients behind one NAT share these. So does everyone, when all
     connections arrive from one address: through a load balancer that does not keep the
     client's address, or through docker's proxy for a port published on 127.0.0.1;
-  - 16 evidence requests at a time (each is a quote), at most 2 per connection and 64 per
-    client (in progress or waiting); one more
+  - 16 evidence requests at a time (each is a quote), at most 2 per connection and 8 per
+    client (in progress or waiting, so one client never holds every turn); one more
     waits up to 5 s for a turn, then gets 503 with `Retry-After` (`BoundHttp` retries);
   - the app gets 10 s to accept a connection and 5 minutes to start answering, counting the
     upload of the request (502 and 504 otherwise); its answer may then stream as long as it

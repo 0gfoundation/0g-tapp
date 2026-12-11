@@ -34,9 +34,10 @@ pub struct EvidenceLimits {
     /// once, without waiting: it would only be waiting on itself.
     pub per_connection: usize,
     /// Evidence requests one client (an IP address) may have in progress or waiting at once,
-    /// across its connections, so that one client cannot queue up every turn by opening many
-    /// connections. One more gets 503 at once. Generous, like every share: behind a NAT, a load
-    /// balancer that hides addresses or docker's proxy, many clients are one address.
+    /// across its connections, so that one client cannot take every turn by opening many
+    /// connections. One more gets 503 at once (`BoundHttp` retries). Half of `in_flight`, so
+    /// one client never holds every turn; behind a NAT, a load balancer that hides addresses or
+    /// docker's proxy, many clients are one address and share it.
     pub per_client: usize,
 }
 
@@ -46,7 +47,7 @@ impl Default for EvidenceLimits {
             in_flight: 16,
             wait: Duration::from_secs(5),
             per_connection: 2,
-            per_client: 64,
+            per_client: 8,
         }
     }
 }

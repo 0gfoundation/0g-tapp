@@ -173,17 +173,19 @@ protect it, `docker.sock` mounts, `privileged`) and the CLI prints them; the
 app still starts. One kind of mount is **refused** outright: a writable bind
 mount reaching tapp-server's own state in `/run/tapp` — the directory itself,
 anything above it (`/run`, `/`, `/var/run`), or a file in it other than the
-socket. That is where the claimed owner, the trust anchors, the apps started this
-boot and the scratch key live, read back on a process restart. Mount
+socket. That is where the claimed owner, the trust anchors and the apps started this
+boot live, read back on a process restart. Mount
 `/run/tapp/tapp.sock` alone, or the directory read-only. On a KMS-configured node the start **fails** when the volume
 key cannot be fetched — an app never silently runs on a plaintext directory.
 The usual cause is ordering: the node must be registered on-chain for the app
 first, which `start-app --register-onchain` handles.
 
-`stop-app` stops containers and leaves the volume open (the key lives in
-TEE-protected kernel memory; a closed volume would protect nothing an open one
-doesn't). To migrate existing plaintext data in: `stop-app`, copy the data into
-the still-mounted `data/` directory, `start-app`.
+`stop-app` stops containers and unmounts the volume, but leaves its mapping open (the key
+lives in TEE-protected kernel memory; a closed volume would protect nothing an open one
+doesn't), and removes the app's directory. The next start mounts it again. Anything put in
+`data/` while the app is stopped lands on the RAM rootfs, not in the volume, and is hidden by
+the next mount: to bring existing data in, copy it while the app runs, through a container
+that mounts `data/`.
 
 ##### Choosing a different data mode (`x-tapp.data`, ≥0.8.0)
 
@@ -203,7 +205,7 @@ services: ...
 | `encrypted` (default) | data disk, LUKS, KMS key | TEE only | **still there** |
 | `plain` | data disk, plaintext | whoever holds the disk | still there |
 | `ram` | RAM rootfs | TEE only | gone |
-| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (key dies with the tapp-server process, as the signer does; volume is wiped and recreated) |
+| `scratch` | data disk, LUKS, per-boot key | TEE only | gone (its key comes from the tapp-server process's root; the open volume outlives a restart of the process, and after a reboot it is wiped and recreated) |
 
 `plain` is for data that protects itself — the KMS's own TEE-sealed share is
 the canonical case (and what breaks the KMS↔FDE bootstrap circle: a KMS node
@@ -1093,8 +1095,9 @@ fails whichever way it came. tapp-cli ≥ 0.11.2 relays through the scans below 
 
 Direct mode against an `https://` server fetches the evidence over a TLS 1.3 connection and
 reports whether it names that connection (`connection : ✓`; `✗` fails the run, a node before
-0.12.0 shows `-`, and so does an app's evidence from a node whose own evidence cannot vouch for
-it — a dev image, or reference values not fetched — with a warning). See [Connection-bound evidence](#connection-bound-evidence).
+0.12.0 shows `-`, and so does an app's evidence from a node whose boot chain could not be
+checked against reference values, with a warning; a node that is relayed, or runs a dev or
+unpublished image, fails it). See [Connection-bound evidence](#connection-bound-evidence).
 
 `docs/verify_app.py` does all of the above the same way (give it the AS, pin and relay as
 `AS_ENDPOINT`, `AS_PUBKEY`, `RELAY`), except the owner check (it does not read

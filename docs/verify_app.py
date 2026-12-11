@@ -69,7 +69,7 @@ def runtime_events(log_b64, quote_b64):
 
     Read as the AS reads the log: up to its end marker (a header of all ones or all zeros)
     or the first event that does not fit. Only events the attestation agent wrote are taken:
-    in RTMR3 (register index 4), tagged AAEL, with SHA-384 of their own bytes as digest. And
+    tagged AAEL (it extends RTMR3), with SHA-384 of their own bytes as digest. And
     the log's RTMR3 events must replay to the quote's RTMR3, so that every one was measured;
     otherwise bytes the AS did not read could be read here as events."""
     log = base64.b64decode(log_b64); o = 8 + 20
@@ -93,14 +93,15 @@ def runtime_events(log_b64, quote_b64):
         if o + dl > len(log):
             break
         data = log[o:o + dl]; o += dl
-        if pcr != 4 or et == 0x3:
+        # The agent's events (tag AAEL) always extend RTMR3, even those it logs under index 1
+        # (when recovering from a crash).
+        aael = et == 0x6 and len(data) >= 8 and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
+        if et == 0x3 or not (pcr == 4 or aael):
             continue
         if sha384 is None:
             return texts, False
         rtmr = hashlib.sha384(rtmr + sha384).digest()
-        if (et == 0x6 and len(data) >= 8
-                and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
-                and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
+        if (aael and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
                 and hashlib.sha384(data).digest() == sha384):
             t = data[8:].decode('utf-8', 'replace')
             if t.startswith("tapp.0g.com "):
@@ -481,11 +482,12 @@ for signer in nodes:
     # production one or unchecked (a dev image's operator has a shell in the TD). Counted
     # before any reconcile failure below, as tapp-cli counts them.
     kms_keys, kms_dropped = kms_entries(kms_raw)
+    texts, rtmr3_ok = runtime_events(j["cc_eventlog"], j["quote"])
     kms_why_not = ("the AS did not verify the quote" if not tm else
                    "the quote does not name this node's signer" if not sig_ok else
                    "the quote is not proven to be made for this request"
                    if fresh is False or (relayed and fresh is not True) else
-                   "the event log does not replay" if not replay_ok else
+                   "the event log does not replay" if not (replay_ok and rtmr3_ok) else
                    "the platform fails" if not platform_ok else
                    "the image is not a published one" if boot_ok is False else
                    "a dev image, whose operator has a shell in the TD" if dev else None)
@@ -493,9 +495,9 @@ for signer in nodes:
     if kms_believed:
         for k in kms_keys:
             kms_seen.setdefault(k["material"], {}).setdefault(k["address"], []).append(signer)
-    # cc_eventlog -> last successful start_app whose compose matches the chain
-    texts, rtmr3_ok = runtime_events(j["cc_eventlog"], j["quote"])
-    last = None
+    # cc_eventlog -> what the app runs now: its last successful start_app or start_service
+    # (each states every service's image; a stop clears it), compared with the chain below
+    current = None
     # The states this boot measured for the app, and whether a restarted tapp-server took
     # over one that is neither the latest nor the one before it (a process stopped between
     # measuring a change and recording it leaves the one before): written by something else.
@@ -516,10 +518,11 @@ for signer in nodes:
             if d.get("app_id") == APP and d.get("result") == "success":
                 # A stop keeps the owner and clears the rest.
                 states.append([d.get("deployer"), "", {}, {}] if op == "stop_app" else fields(d))
-                if op == "start_app" and d.get("compose_hash") == compose_hex:
-                    last = d
+                current = None if op == "stop_app" else d
+    last = current if current and current.get("compose_hash") == compose_hex else None
     if not last:
-        print("  4. FAIL: no successful start_app whose compose matches the chain")
+        print("  4. FAIL: what the app runs now (its last successful start_app or start_service) "
+              "does not match the chain's compose, or it is not running")
         show_kms_keys(kms_keys, kms_dropped, kms_why_not)
         all_ok = False; continue
     ev_vol = b"".join(k.encode() + b":" + bytes.fromhex(v) + b"\n"
