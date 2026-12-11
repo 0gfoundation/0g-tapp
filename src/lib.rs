@@ -245,9 +245,9 @@ pub struct TappServiceImpl {
 /// The KMS keys this boot's earlier tapp-server processes handed out, read back from the
 /// `get_secret_resource` events they measured.
 ///
-/// So the evidence lists every key taken this boot, not just this process's, and an app
-/// need not ask again after a restart: asking again only adds another event to the log,
-/// which every verification then carries. Best effort: a node that cannot read its own
+/// So the evidence lists every key taken this boot, not just this process's, and a key
+/// taken again after a restart is not measured again (`MetadataLog::already_measured`).
+/// Best effort: a node that cannot read its own
 /// event log lists only what it hands out from now on, and says so. Verifiers read the log
 /// themselves and still see the rest.
 async fn kms_keys_of_this_boot(
@@ -437,66 +437,41 @@ fn open_kms_answer(
 
 /// Append a SHA-384 measured KMS acquisition, then publish only its public metadata.
 /// A failed append publishes nothing; callers must not release or use the secret.
+/// A key the log already names, with nothing new to say, counts as recorded and appends
+/// nothing.
 #[derive(Default)]
 struct SecretMeasurement {
     recorded: bool,
     identity_changed: bool,
 }
 
-async fn measure_secret_resource_with(
-    measurement_service: &measurement_service::MeasurementService,
-    boot_service: &BootService,
-    key_metadata: &Mutex<identity::MetadataLog>,
+/// A `get_secret_resource` event: only what is about the key. The app's compose, volumes,
+/// images and owner are in the start_app / start_service / stop_app events before it in the
+/// same ordered log. Copying them into every event, as tapp-server ≤ 0.11.1 did, made each
+/// about 2 KB, mostly the two hash maps (0g-tapp#183).
+fn secret_event(
     app_id: &str,
     material: &str,
     success: bool,
+    timestamp: i64,
     key_commitment: Option<&identity::KeyCommitment>,
     key_identity: Option<&identity::KeyIdentity>,
     answer: Option<&kms_client::KmsAnswer>,
-) -> SecretMeasurement {
-    // Best-effort: an app fetching a secret before its measurements are known is
-    // unusual but must still be recorded, so missing app_info leaves empty hashes
-    // rather than skipping the event.
-    let info = boot_service.get_app_info(app_id).await.ok().flatten();
-    let m = boot::AppMeasurement {
-        app_id: app_id.to_string(),
-        operation: measurement_service::OPERATION_NAME_GET_SECRET_RESOURCE.to_string(),
-        result: String::new(),
-        error: None,
-        compose_hash: info
-            .as_ref()
-            .map(|i| i.compose_content.hash.clone())
-            .unwrap_or_default(),
-        volumes_hash: info
-            .as_ref()
-            .map(|i| i.mount_files.hash.clone())
-            .unwrap_or_default(),
-        image_hash: info
-            .as_ref()
-            .map(|i| i.compose_content.image_hash.clone())
-            .unwrap_or_default(),
-        deployer: info.as_ref().map(|i| i.owner.clone()).unwrap_or_default(),
-        timestamp: utils::current_timestamp(),
-    };
-    let m = if success {
-        m.with_success()
-    } else {
-        m.with_failure("KMS request or decryption failed".to_string())
-    };
-
-    // `material` has no field on AppMeasurement, so it is added to the serialised
-    // object rather than changing a struct every other measured operation shares.
-    let mut payload = match serde_json::to_value(&m) {
-        Ok(serde_json::Value::Object(o)) => o,
-        _ => {
-            tracing::error!("failed to serialise get_secret_resource measurement");
-            return SecretMeasurement::default();
-        }
-    };
+) -> serde_json::Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("app_id".into(), app_id.into());
     payload.insert(
-        "material".to_string(),
-        serde_json::Value::String(material.to_string()),
+        "operation".into(),
+        measurement_service::OPERATION_NAME_GET_SECRET_RESOURCE.into(),
     );
+    if success {
+        payload.insert("result".into(), "success".into());
+    } else {
+        payload.insert("result".into(), "failed".into());
+        payload.insert("error".into(), "KMS request or decryption failed".into());
+    }
+    payload.insert("timestamp".into(), timestamp.into());
+    payload.insert("material".into(), material.into());
     payload.extend(report_data::kms_event_fields(
         None,
         answer.map(|a| (a.url.as_str(), a.attested)),
@@ -507,20 +482,64 @@ async fn measure_secret_resource_with(
     if let Some(id) = key_identity {
         payload.insert("identity".into(), serde_json::json!(id));
     }
+    serde_json::Value::Object(payload)
+}
 
+async fn measure_secret_resource_with(
+    measurement_service: &measurement_service::MeasurementService,
+    key_metadata: &Mutex<identity::MetadataLog>,
+    app_id: &str,
+    material: &str,
+    success: bool,
+    key_commitment: Option<&identity::KeyCommitment>,
+    key_identity: Option<&identity::KeyIdentity>,
+    answer: Option<&kms_client::KmsAnswer>,
+) -> SecretMeasurement {
+    let attested = answer.is_some_and(|a| a.attested);
+    // A key this boot's events already name, with nothing new to say about it, is not
+    // measured again: the event log only grows within a boot, every verification carries
+    // all of it, and an AS on default settings refuses evidence past 4 MiB (0g-tapp#183).
+    // Two concurrent first fetches of one key may both be measured; that is harmless.
+    if success {
+        if let Some(c) = key_commitment {
+            if key_metadata
+                .lock()
+                .await
+                .already_measured(app_id, c, key_identity, attested)
+            {
+                return SecretMeasurement {
+                    recorded: true,
+                    identity_changed: false,
+                };
+            }
+        }
+    }
+
+    let payload = secret_event(
+        app_id,
+        material,
+        success,
+        utils::current_timestamp(),
+        key_commitment,
+        key_identity,
+        answer,
+    );
     match measurement_service
         .extend_measurement(
             measurement_service::OPERATION_NAME_GET_SECRET_RESOURCE,
-            &serde_json::Value::Object(payload).to_string(),
+            &payload.to_string(),
         )
         .await
     {
         Ok(()) => {
             let mut identity_changed = false;
-            if let Some(c) = key_commitment {
+            if let Some(c) = key_commitment.filter(|_| success) {
                 let mut metadata = key_metadata.lock().await;
                 identity_changed =
                     identity_snapshot::publish_measured(&mut metadata, app_id, c, key_identity);
+                if attested {
+                    metadata.record_attested(app_id, c);
+                }
             }
             SecretMeasurement {
                 recorded: true,
@@ -734,7 +753,6 @@ impl TappServiceImpl {
     ) -> bool {
         let outcome = measure_secret_resource_with(
             self.measurement_service.as_ref(),
-            self.boot_service.as_ref(),
             self.key_metadata.as_ref(),
             app_id,
             material,
@@ -1123,14 +1141,12 @@ impl TappService for TappServiceImpl {
                         let keys = self.app_key_service.clone();
                         let id = app_id.clone();
                         let measurements = self.measurement_service.clone();
-                        let boot = self.boot_service.clone();
                         let metadata = self.key_metadata.clone();
                         // Asked for per version: the volume on disk decides which it needs, and
                         // a move to version 2 takes both. Each key is measured like any other.
                         boot::DataPlan::Encrypted(Box::new(move |version: u32| {
                             let (kms, keys, id) = (kms.clone(), keys.clone(), id.clone());
-                            let (measurements, boot, metadata) =
-                                (measurements.clone(), boot.clone(), metadata.clone());
+                            let (measurements, metadata) = (measurements.clone(), metadata.clone());
                             Box::pin(async move {
                                 let (secret, answer) = kms_derive_with(
                                     &kms,
@@ -1150,7 +1166,6 @@ impl TappService for TappServiceImpl {
                                 .map_err(|e| e.to_string())?;
                                 if !measure_secret_resource_with(
                                     measurements.as_ref(),
-                                    boot.as_ref(),
                                     metadata.as_ref(),
                                     &id,
                                     &c.material,
@@ -1384,22 +1399,18 @@ impl TappService for TappServiceImpl {
                 .map_err(|e| Status::internal(e.to_string()))?;
                 let id = identity::KeyIdentity::app_signer(&secret, c.clone())
                     .map_err(Status::internal)?;
-                let already_measured =
-                    self.key_metadata
-                        .lock()
-                        .await
-                        .contains(&req.app_id, &c, Some(&id));
-                if !already_measured
-                    && !self
-                        .measure_secret_resource(
-                            &req.app_id,
-                            identity::APP_SIGNER_MATERIAL,
-                            true,
-                            Some(&c),
-                            Some(&id),
-                            Some(&answer),
-                        )
-                        .await
+                // Measured once per boot: measure_secret_resource skips a key the log
+                // already names, unless this answer was checked and no earlier one was.
+                if !self
+                    .measure_secret_resource(
+                        &req.app_id,
+                        identity::APP_SIGNER_MATERIAL,
+                        true,
+                        Some(&c),
+                        Some(&id),
+                        Some(&answer),
+                    )
+                    .await
                 {
                     return Err(Status::unavailable(
                         "cannot measure the KMS app signing identity",
@@ -2851,17 +2862,16 @@ impl TappService for TappServiceImpl {
         let signer = auth_layer::get_signer_address(&request);
 
         let req = request.into_inner();
-        let registry = req.registry.clone();
+        // No registry named: the one the node is logged in to, not Docker Hub regardless
+        // (0g-tapp#183), and refused rather than guessed when there are several.
+        let actual_registry = boot::logout_registry(
+            &req.registry,
+            &boot::logged_in_registries(&boot::docker_config_file()),
+        )
+        .map_err(Status::invalid_argument)?;
 
         // Execute docker logout
-        self.boot_service.docker_logout(&registry).await?;
-
-        // Determine actual registry for response
-        let actual_registry = if registry.is_empty() {
-            "docker.io".to_string()
-        } else {
-            registry
-        };
+        self.boot_service.docker_logout(&actual_registry).await?;
 
         // Record measurement
         let measurement = serde_json::json!({
@@ -3307,6 +3317,98 @@ mod tests {
     }
 
     const PIN: &str = "0x8745d897b66f77d711afa62f282b6b540236e72c3d5d1a2b1e18875f1fc33298";
+
+    /// An event log holding `events` as get_secret_resource events, in the TCG form the
+    /// readers parse.
+    fn secret_event_log(events: &[serde_json::Value]) -> String {
+        use base64::Engine;
+        let mut bytes = vec![0; 28];
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for event in events {
+            let text = format!("tapp.0g.com get_secret_resource {event}");
+            let mut data = vec![0; 4];
+            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            data.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&6u32.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&0xcu16.to_le_bytes());
+            bytes.extend_from_slice(&[0; 48]);
+            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&data);
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    #[test]
+    fn a_secret_event_says_only_what_is_about_the_key_and_still_reads_back() {
+        // An AgenticID seal: chainId(8) ‖ contract(20) ‖ sealId(32).
+        let material = "ab".repeat(60);
+        let c = tapp_common::kms::commitment("agents", &material, &[7; 32]).unwrap();
+        let answer = kms_client::KmsAnswer {
+            url: "https://kms.example:9443".into(),
+            attested: true,
+        };
+        let event = secret_event(
+            "agents",
+            &c.material,
+            true,
+            1_764_000_000,
+            Some(&c),
+            None,
+            Some(&answer),
+        );
+        let mut fields: Vec<&str> = event
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort();
+        assert_eq!(
+            fields,
+            [
+                "app_id",
+                "key_commitment",
+                "kms_attested",
+                "kms_url",
+                "material",
+                "operation",
+                "result",
+                "timestamp"
+            ]
+        );
+        // It was about 2 KB with the app's hashes copied in.
+        let size = event.to_string().len();
+        assert!(size < 600, "{size} bytes");
+
+        // An identity-bearing one, as GetAppSigner writes.
+        let signer =
+            tapp_common::kms::commitment("agents", identity::APP_SIGNER_MATERIAL, &[8; 32])
+                .unwrap();
+        let id = identity::KeyIdentity::app_signer(&[8; 32], signer.clone()).unwrap();
+        let unchecked = kms_client::KmsAnswer {
+            url: "http://kms.example:8080".into(),
+            attested: false,
+        };
+        let with_identity = secret_event(
+            "agents",
+            identity::APP_SIGNER_MATERIAL,
+            true,
+            1_764_000_001,
+            Some(&signer),
+            Some(&id),
+            Some(&unchecked),
+        );
+
+        // What a restarted tapp-server and the verifiers read back from it is unchanged.
+        let log =
+            identity::MetadataLog::restore(&secret_event_log(&[event, with_identity])).unwrap();
+        assert!(log.already_measured("agents", &c, None, true));
+        assert!(log.already_measured("agents", &signer, Some(&id), false));
+        assert!(!log.already_measured("agents", &signer, Some(&id), true));
+        assert_eq!(log.of("agents").0, [id]);
+    }
 
     #[test]
     fn both_anchor_fields_empty_means_leave_alone() {

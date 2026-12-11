@@ -18,7 +18,7 @@ The standard procedure — and the pitfall checklist — for deploying an app (u
 | 2 | `start-app` to bring up the services | `docker-login` to the private registry first; `.env` must have both `TAPP_REGISTRY`/`SETTLEMENT_CONTRACT` | ✅ | ✅ |
 | 3 | `register-onchain` to register on-chain | 1 0G stake each | ✅ | ✅ |
 
-> Steps 2+3 can be combined into one command: `start-app --register-onchain --rpc-url … --contract … --stake-wei …`
+> Steps 2+3 can be combined into one command: `start-app --register-onchain --rpc-url … --contract … --stake-wei …` (`--stake-wei` is needed only when the run registers the app or adds a node; tapp-cli ≤ 0.11.2 asks for it every time)
 > It syncs the chain **before** the containers start: not registered→registerApp; this node's signer absent and exactly one other node→updateNode replacing it (the restart case); several other nodes→addNode unless `--old-signer` names the one to replace; `--add-node` to scale out. Each node's record is rewritten to what that node runs (its own compose/mount-file override where they differ from the app default — e.g. each KMS node's kms.toml); a single-node app's declaration follows too, a multi-node app's moves with `update-onchain` once every node is upgraded.
 > The server pulls images and computes hashes first, and only brings services up after the transactions confirm. Re-running it after a restart or an upgrade is the whole re-sync.
 | 4 | `authorizeInvalidator(appId, <SandboxServing contract address>)` | authorizes the sibling contract SandboxServing to call `invalidateAcks`, so that a price change can invalidate user acks; **must happen before step 5** | ✅ | — |

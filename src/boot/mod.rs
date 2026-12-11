@@ -1458,9 +1458,91 @@ enable_eventlog = true
     }
 }
 
+/// Where docker keeps its credentials: `$DOCKER_CONFIG/config.json`, else
+/// `~/.docker/config.json`, as the docker CLI looks for it.
+pub fn docker_config_file() -> PathBuf {
+    std::env::var_os("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".docker")))
+        .unwrap_or_else(|| PathBuf::from("/root/.docker"))
+        .join("config.json")
+}
+
+/// The registries docker holds credentials for, in the form `docker logout` takes. None
+/// when the file is missing or unreadable: then there is nothing to choose between.
+pub fn logged_in_registries(config: &Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(config) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut registries: Vec<String> = config["auths"]
+        .as_object()
+        .map(|auths| {
+            auths
+                .keys()
+                .map(|k| match k.as_str() {
+                    "https://index.docker.io/v1/" => "docker.io".to_string(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    registries.sort();
+    registries.dedup();
+    registries
+}
+
+/// The registry a logout means: the one named; else the one registry the node is logged in
+/// to; Docker Hub when it is logged in to none, as `docker logout` does; and refused when it
+/// is logged in to several, rather than logging out of one it was not asked to.
+pub fn logout_registry(named: &str, logged_in: &[String]) -> Result<String, String> {
+    if !named.is_empty() {
+        return Ok(named.to_string());
+    }
+    match logged_in {
+        [] => Ok("docker.io".to_string()),
+        [only] => Ok(only.clone()),
+        several => Err(format!(
+            "logged in to several registries ({}); name one with --registry",
+            several.join(", ")
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logout_without_a_registry_means_the_one_logged_in_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        assert!(logged_in_registries(&config).is_empty());
+        assert_eq!(logout_registry("", &[]).unwrap(), "docker.io");
+
+        std::fs::write(&config, r#"{"auths":{"ghcr.io":{"auth":"eA=="}}}"#).unwrap();
+        let one = logged_in_registries(&config);
+        assert_eq!(one, ["ghcr.io"]);
+        assert_eq!(logout_registry("", &one).unwrap(), "ghcr.io");
+        assert_eq!(logout_registry("quay.io", &one).unwrap(), "quay.io");
+
+        // A credential helper leaves empty entries; Docker Hub is keyed by its index URL.
+        std::fs::write(
+            &config,
+            r#"{"auths":{"ghcr.io":{},"https://index.docker.io/v1/":{}},"credsStore":"x"}"#,
+        )
+        .unwrap();
+        let two = logged_in_registries(&config);
+        assert_eq!(two, ["docker.io", "ghcr.io"]);
+        let refused = logout_registry("", &two).unwrap_err();
+        assert!(refused.contains("docker.io, ghcr.io"), "{refused}");
+        assert_eq!(logout_registry("ghcr.io", &two).unwrap(), "ghcr.io");
+
+        std::fs::write(&config, "not json").unwrap();
+        assert!(logged_in_registries(&config).is_empty());
+    }
 
     #[test]
     fn evidence_reserves_an_empty_extension_namespace_outside_the_runtime_hash() {

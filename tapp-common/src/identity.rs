@@ -232,8 +232,38 @@ fn canonical_hex(s: &str, bytes: Option<usize>) -> bool {
 pub struct MetadataLog {
     commitments: BTreeMap<String, BTreeMap<(String, String, String), KeyCommitment>>,
     identities: BTreeMap<String, BTreeMap<(String, String, String, String), KeyIdentity>>,
+    /// Per app, the commitments some event says were taken over a KMS connection checked
+    /// against attestation (`kms_attested: true`).
+    attested: BTreeMap<String, std::collections::BTreeSet<(String, String, String)>>,
 }
 impl MetadataLog {
+    fn commitment_key(c: &KeyCommitment) -> (String, String, String) {
+        (c.material.clone(), c.scheme.clone(), c.commitment.clone())
+    }
+    pub fn record_attested(&mut self, app_id: &str, commitment: &KeyCommitment) {
+        self.attested
+            .entry(app_id.into())
+            .or_default()
+            .insert(Self::commitment_key(commitment));
+    }
+    /// Whether this boot's events already say all that a new event for this acquisition
+    /// would: the commitment, the identity if one is given, and an attested connection if
+    /// this one was. A key taken again adds nothing a verifier reads, only another event
+    /// that every later verification carries (0g-tapp#183).
+    pub fn already_measured(
+        &self,
+        app_id: &str,
+        commitment: &KeyCommitment,
+        identity: Option<&KeyIdentity>,
+        attested: bool,
+    ) -> bool {
+        self.contains(app_id, commitment, identity)
+            && (!attested
+                || self
+                    .attested
+                    .get(app_id)
+                    .is_some_and(|s| s.contains(&Self::commitment_key(commitment))))
+    }
     pub fn record(
         &mut self,
         app_id: &str,
@@ -309,6 +339,9 @@ impl MetadataLog {
                 .get("identity")
                 .and_then(|v| serde_json::from_value::<KeyIdentity>(v.clone()).ok())
                 .filter(|id| id.problem().is_none() && id.key_ref.as_ref() == Some(&c));
+            if event["kms_attested"].as_bool() == Some(true) {
+                log.record_attested(app_id, &c);
+            }
             log.record(app_id, c, identity);
         }
         Ok(log)
@@ -423,5 +456,34 @@ mod tests {
         let log = MetadataLog::restore(&event_log(&[e])).unwrap();
         assert!(log.of("sandbox").0.is_empty());
         assert_eq!(log.of("sandbox").1, vec![c]);
+    }
+    #[test]
+    fn a_key_taken_again_is_measured_again_only_when_the_event_would_say_more() {
+        let id = key();
+        let c = id.key_ref.clone().unwrap();
+        let unchecked = serde_json::json!({"app_id":"sandbox","material":c.material,
+            "result":"success","key_commitment":c,"kms_attested":false});
+        let log = MetadataLog::restore(&event_log(&[unchecked.clone()])).unwrap();
+        assert!(log.already_measured("sandbox", &c, None, false));
+        // Over a checked connection now: that is new, and a verifier reads it.
+        assert!(!log.already_measured("sandbox", &c, None, true));
+        // So is an identity no event declared, and another app taking the same commitment.
+        assert!(!log.already_measured("sandbox", &c, Some(&id), false));
+        assert!(!log.already_measured("other", &c, None, false));
+
+        let mut checked = unchecked;
+        checked["kms_attested"] = true.into();
+        checked["identity"] = serde_json::json!(id);
+        let log = MetadataLog::restore(&event_log(&[checked])).unwrap();
+        assert!(log.already_measured("sandbox", &c, Some(&id), true));
+        assert!(log.already_measured("sandbox", &c, None, false));
+
+        let other = crate::kms::commitment("sandbox", "ab", &[3; 32]).unwrap();
+        assert!(!log.already_measured("sandbox", &other, None, false));
+        let mut log = MetadataLog::default();
+        log.record("sandbox", other.clone(), None);
+        assert!(!log.already_measured("sandbox", &other, None, true));
+        log.record_attested("sandbox", &other);
+        assert!(log.already_measured("sandbox", &other, None, true));
     }
 }
