@@ -1020,8 +1020,19 @@ fn eventlog_trust_anchors(cc_eventlog_b64: &str) -> Result<Option<TrustAnchors>>
         cc_eventlog_b64,
         &["claim_config", "update_trust_anchors", "claim_resumed"],
     )?;
+    // An absent field states the empty value: a configured claim at startup recorded only
+    // the KMS nodes before 0.12.0, and its resume states every field.
     let anchors_of = |v: &serde_json::Value| {
-        (v["kbs_node_urls"].clone(), v["scan_url"].clone(), v["scan_public_key"].clone())
+        let urls: Vec<String> = v["kbs_node_urls"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|u| u.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text = |k: &str| v[k].as_str().unwrap_or("").to_string();
+        (urls, text("scan_url"), text("scan_public_key"))
     };
     let mut revisions = 0;
     let mut resumed_differently = false;
@@ -3298,6 +3309,19 @@ mod resumed_claim_tests {
         format!(
             r#"tapp.0g.com {op} {{"owner":"{owner}","kbs_node_urls":["https://kms:9443"],"scan_url":"{scan}","scan_public_key":"0x01"}}"#
         )
+    }
+
+    #[test]
+    fn a_configured_claim_that_names_no_verifier_resumes_as_itself() {
+        // A configured claim at startup before 0.12.0 recorded the KMS nodes only; its resume
+        // states every field, empty where there is no verifier.
+        let claim =
+            r#"tapp.0g.com claim_config {"owner":"0xa","kbs_node_urls":["https://kms:9443"]}"#;
+        let resumed = r#"tapp.0g.com claim_resumed {"owner":"0xa","kbs_node_urls":["https://kms:9443"],"scan_url":"","scan_public_key":"","config_resumed":true}"#;
+        let a = eventlog_trust_anchors(&log_of(&[claim.into(), resumed.into()]))
+            .unwrap()
+            .unwrap();
+        assert!(!a.resumed_differently && !a.ever_resumed_differently);
     }
 
     #[test]

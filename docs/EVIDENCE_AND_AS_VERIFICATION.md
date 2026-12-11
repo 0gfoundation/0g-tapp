@@ -498,8 +498,8 @@ On every VM reboot the RTMRs are zeroed, the claim happens again, and it is meas
 A tapp-server restarted within the same boot measures what it read back instead: `claim_resumed` (the owner and anchors, which must repeat the claim / update before it) and `apps_resumed` (each app's owner and hashes, which must be the state after its last `start_app`/`start_service`/`stop_app` or the one before); anything else was written by something other than tapp-server (`verify-app` checks both).
 
 **`tapp-cli verify-app` already performs the rules in this section automatically** (v0.3.0+): in chain mode the reconcile line prints
-`owner✓/✗/⚠️` (✓ = claim_config owner == on-chain owner; ✗ = mismatch, or claim events that contradict each other,
-Result ❌; ⚠️ = no claim_config event, so the owner is not checked — exit 2). Since v0.9.0 it also compares the boot chain itself, locally, against the published
+`owner✓/✗/?` (✓ = claim_config owner == on-chain owner; ✗ = mismatch, or claim events that contradict each other,
+Result ❌; ? = no claim_config event, so the owner is not checked — the owner line says ⚠️, exit 2). Since v0.9.0 it also compares the boot chain itself, locally, against the published
 `verifier/reference-values/…/<env>.json` (read from the AS's signed token, as tappscan does) and names the image; on no match it
 prints the measured components in the reference-value JSON format, ready to publish.
 

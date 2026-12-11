@@ -457,16 +457,20 @@ impl DockerComposeManager {
             container_name: String,
         }
 
-        // docker compose images --format json outputs a JSON array
+        // docker compose images --format json outputs a JSON array. What it says is measured,
+        // so output that does not parse is an error, not "no images": a measurement taken
+        // over an empty answer would restate whatever was measured before.
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let images: Vec<ImageInfo> = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
-            warn!(
-                error = %e,
-                output = %stdout,
-                "Failed to parse docker compose images JSON output"
-            );
+        let images: Vec<ImageInfo> = if stdout.trim().is_empty() {
             Vec::new()
-        });
+        } else {
+            serde_json::from_str(stdout.trim()).map_err(|e| {
+                DockerError::ContainerOperationFailed {
+                    operation: "docker_compose_images".to_string(),
+                    reason: format!("cannot parse docker compose images output: {e}"),
+                }
+            })?
+        };
 
         // Build map: service_name -> ContainerImageInfo
         let mut image_map = std::collections::BTreeMap::new();

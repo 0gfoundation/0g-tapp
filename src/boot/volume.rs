@@ -262,18 +262,23 @@ async fn is_mountpoint(dir: &str) -> TappResult<bool> {
 /// - the device's first blocks are read here, so a read error is an error;
 /// - blkid's low-level probe (uncached; it validates superblock checksums) says 0 for a
 ///   signature, 2 for none, 8 for two that conflict;
-/// - an ext4 magic that blkid does not vouch for — a damaged superblock, recoverable from a
-///   backup one — is an error, not a "no".
+/// - a superblock that looks like ext4's (its magic, a revision of 0 or 1, a block size up to
+///   64 KiB) which blkid does not vouch for — a damaged one, recoverable from a backup — is an
+///   error, not a "no".
 ///
-/// mkfs runs only on 2 with no magic. A volume this module has just formatted has its start
-/// zeroed (see [`ensure_luks`]), so its decrypted bytes cannot carry the magic by chance.
+/// mkfs runs only on 2 with no such superblock. A volume this module has just formatted has its
+/// start zeroed (see [`ensure_luks`]); one whose formatting was interrupted before that holds
+/// pseudo-random bytes, which pass all three checks about once in 2^45.
 async fn has_filesystem(dev: &str) -> TappResult<bool> {
     let path = dev.to_string();
     let magic = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         use std::io::Read;
         let mut head = [0u8; 4096];
         std::fs::File::open(&path)?.read_exact(&mut head)?;
-        Ok(head[1080..1082] == [0x53, 0xEF])
+        // The superblock is at 1024: s_log_block_size at +24, s_magic at +56, s_rev_level +76.
+        let u32_at =
+            |o: usize| u32::from_le_bytes([head[o], head[o + 1], head[o + 2], head[o + 3]]);
+        Ok(head[1080..1082] == [0x53, 0xEF] && u32_at(1024 + 76) <= 1 && u32_at(1024 + 24) <= 6)
     })
     .await
     .map_err(|e| err(format!("reading {dev}: {e}")))?
@@ -289,8 +294,8 @@ async fn has_filesystem(dev: &str) -> TappResult<bool> {
         (Some(0), _) => Ok(true),
         (Some(2), false) => Ok(false),
         (Some(2), true) => Err(err(format!(
-            "{dev} carries an ext4 superblock magic that blkid does not vouch for (a damaged \
-             superblock?): not formatting it; check it with e2fsck"
+            "{dev} carries what looks like an ext4 superblock that blkid does not vouch for (a \
+             damaged one?): not formatting it; check it with e2fsck"
         ))
         .into()),
         (other, _) => Err(err(format!(
@@ -997,7 +1002,17 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
     }
 
     let mapper_dev = PathBuf::from("/dev/mapper").join(mapper);
-    if !mapper_dev.exists() {
+    let opened = !mapper_dev.exists();
+    if formatted && !opened {
+        // A mapping already open under this name maps something else than the image just
+        // formatted (an image deleted while its mapping stayed open): it is not ours to zero.
+        return Err(err(format!(
+            "{} is already open, but {img_str} was only just formatted: close it first",
+            mapper_dev.display()
+        ))
+        .into());
+    }
+    if opened {
         run(
             "cryptsetup",
             &["open", "--key-file", "-", &loop_dev, mapper],

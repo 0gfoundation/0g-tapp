@@ -989,10 +989,24 @@ pub async fn establish_owner_at_startup(
         // Measured before it takes effect, as ClaimConfig does: a claim the event log does not
         // show must not hold, nor be persisted for a later process to resume.
         if needs_measurement {
+            // The same fields as ClaimConfig's event, so that a restart resuming this claim
+            // (claim_resumed, which states them all) repeats it rather than differing.
+            let (tls_key_source, scan_url, scan_public_key) = claimed_config
+                .map(|(_, c)| {
+                    (
+                        c.tls_key_source.as_str(),
+                        c.scan_url.as_str(),
+                        c.scan_public_key.as_str(),
+                    )
+                })
+                .unwrap_or_default();
             let measurement_data = serde_json::json!({
                 "operation": measurement_service::OPERATION_NAME_CLAIM_CONFIG,
                 "owner": owner,
                 "kbs_node_urls": kbs_node_urls,
+                "tls_key_source": tls_key_source,
+                "scan_url": scan_url,
+                "scan_public_key": scan_public_key,
                 "timestamp": utils::current_timestamp()
             })
             .to_string();

@@ -1130,9 +1130,11 @@ so scripts and CI can use it:
   platform ✗).
 - **2**: passed with a warning (unpinned AS, dev image off mainnet, a TCB trailing Intel's
   latest, reference values unavailable, KMS keys taken while the node did not check the KMS
-  against attestation; in chain mode, no `claim_config` event to check the owner against;
-  claimed config a restart could not carry over or read; in direct mode over TLS, evidence
-  naming no connection, or a node whose boot chain could not be checked).
+  against attestation; in chain mode, no `claim_config` event to check the owner against, or a
+  quote not proven fresh (a server that predates challenges); claimed config a restart could
+  not carry over or read, or anchors a restart took over differently earlier this boot; in
+  direct mode over TLS, evidence naming no connection, or a node whose boot chain could not be
+  checked).
 
 The **platform** line reads the TD itself out of the AS token, as the AS policy used to:
 a TD launched with **DEBUG** fails whatever else passes (its host can read and write its
