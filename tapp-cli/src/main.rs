@@ -2774,9 +2774,9 @@ async fn get_app_info(server: &str, app_id: String) -> Result<(), Box<dyn std::e
 /// Nothing printed at all means the event log has no config event, which is a third state
 /// again: a pre-0.4 image, or a node that was never claimed.
 /// The trust-anchor findings printed as warnings: a restart that could not carry the claimed
-/// config over, or could not read it.
+/// config over, or could not read it, or took over different anchors earlier this boot.
 fn anchors_warn(anchors: Option<&tapp_common::verify::TrustAnchors>) -> bool {
-    anchors.is_some_and(|a| a.config_unreadable || a.not_carried_over)
+    anchors.is_some_and(|a| a.config_unreadable || a.not_carried_over || a.ever_resumed_differently)
 }
 
 fn print_trust_anchors(
@@ -3674,9 +3674,12 @@ fn print_node_verdict(
                 "✗ the quote echoes a different challenge — not produced for this request",
             None if n.relayed_by.is_some() =>
                 "✗ unproven (server predates challenges) — a relay could be replaying it",
-            None => "? unproven (server predates challenges)",
+            None =>
+                "⚠️  unproven (server predates challenges) — an older capture could be replayed",
         }
     );
+    // Not a failure for a server that cannot answer a challenge, but not clean either.
+    out.warned |= n.fresh.is_none();
     print_tls_binding(&n.tls_public_key, "    ", 11);
     print_connection_binding(n.connection, "    ", 11);
     let (warned, failed) = print_typed_identity(&n.identity, n.identity_unattested(), "    ", 11);

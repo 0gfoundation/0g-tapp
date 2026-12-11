@@ -2365,7 +2365,9 @@ async fn evaluate_node(
 
     // ④a signer binding: the quote names the signer the chain registered
     let attested = read_report_data(&j, quote_b64, nonce, app_id);
-    v.signer_ok = attested.is(node.signer.as_bytes());
+    // An empty record (an answerer no registration names) matches no signer: a legacy quote
+    // over zero report_data reads as the zero address.
+    v.signer_ok = !node.signer.is_zero() && attested.is(node.signer.as_bytes());
     // app-tls presents the app's key, the one the app's evidence attests.
     v.connection = ConnectionBinding::judge(&attested, app_id, ours, KeyOf::Evidence);
     v.as_trust = check.trust();

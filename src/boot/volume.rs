@@ -258,17 +258,22 @@ async fn is_mountpoint(dir: &str) -> TappResult<bool> {
 }
 
 /// Whether `dev` holds a filesystem. mkfs follows a "no", so a "no" has to be known, never a
-/// failure taken for one. The device's first blocks are read here first, so that a read error
-/// is an error; then blkid's low-level probe, which validates what it finds (superblock
-/// checksums included) and uncached says 0 for a signature, 2 for none, 8 for two that
-/// conflict. Only 2 lets mkfs run. A fresh volume's decrypted bytes are pseudo-random, so a
-/// two-byte magic alone would sometimes take one for ext4.
+/// failure taken for one, and never an ext4 volume blkid will not vouch for:
+/// - the device's first blocks are read here, so a read error is an error;
+/// - blkid's low-level probe (uncached; it validates superblock checksums) says 0 for a
+///   signature, 2 for none, 8 for two that conflict;
+/// - an ext4 magic that blkid does not vouch for — a damaged superblock, recoverable from a
+///   backup one — is an error, not a "no".
+///
+/// mkfs runs only on 2 with no magic. A volume this module has just formatted has its start
+/// zeroed (see [`ensure_luks`]), so its decrypted bytes cannot carry the magic by chance.
 async fn has_filesystem(dev: &str) -> TappResult<bool> {
     let path = dev.to_string();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    let magic = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         use std::io::Read;
         let mut head = [0u8; 4096];
-        std::fs::File::open(&path)?.read_exact(&mut head)
+        std::fs::File::open(&path)?.read_exact(&mut head)?;
+        Ok(head[1080..1082] == [0x53, 0xEF])
     })
     .await
     .map_err(|e| err(format!("reading {dev}: {e}")))?
@@ -280,14 +285,34 @@ async fn has_filesystem(dev: &str) -> TappResult<bool> {
         .status()
         .await
         .map_err(|e| err(format!("cannot run blkid on {dev}: {e}")))?;
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(2) => Ok(false),
-        other => Err(err(format!(
+    match (status.code(), magic) {
+        (Some(0), _) => Ok(true),
+        (Some(2), false) => Ok(false),
+        (Some(2), true) => Err(err(format!(
+            "{dev} carries an ext4 superblock magic that blkid does not vouch for (a damaged \
+             superblock?): not formatting it; check it with e2fsck"
+        ))
+        .into()),
+        (other, _) => Err(err(format!(
             "blkid -p on {dev} failed ({other:?}): not formatting it"
         ))
         .into()),
     }
+}
+
+/// Zero the first MiB of a volume just formatted: its decrypted bytes are otherwise
+/// pseudo-random, and could carry an ext4 magic by chance.
+async fn zero_start(dev: &str) -> TappResult<()> {
+    let path = dev.to_string();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path)?;
+        f.write_all(&vec![0u8; 1 << 20])?;
+        f.sync_all()
+    })
+    .await
+    .map_err(|e| err(format!("zeroing {dev}: {e}")))?
+    .map_err(|e| err(format!("cannot zero the start of {dev}: {e}")).into())
 }
 
 /// Nominal (sparse) size of a new volume: the whole data disk. All apps on
@@ -952,7 +977,8 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
     // resumable after a crash at any point.
     // Formatting is what destroys data, so "not LUKS" is read from the image's bytes, not
     // inferred from a tool that may simply have failed to run.
-    if !is_luks(img).await? {
+    let formatted = !is_luks(img).await?;
+    if formatted {
         run(
             "cryptsetup",
             &[
@@ -980,10 +1006,12 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
         .await?;
     }
     let mapper_str = mapper_dev.to_string_lossy().to_string();
+    if formatted {
+        zero_start(&mapper_str).await?;
+    }
 
-    // blkid exits 2 when it finds no signature — a freshly formatted (or mkfs-interrupted)
-    // volume that still needs a filesystem. Any other failure is an error: mkfs over a volume
-    // that has one would destroy it, and mke2fs asks no question without a terminal.
+    // A filesystem only where there is known to be none (see has_filesystem): mkfs over a
+    // volume that has one would destroy it, and mke2fs asks no question without a terminal.
     if !has_filesystem(&mapper_str).await? {
         run("mkfs.ext4", &["-q", &mapper_str], None).await?;
         info!(app_id, "created ext4 filesystem on volume");

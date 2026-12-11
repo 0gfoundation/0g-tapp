@@ -1366,9 +1366,15 @@ enable_eventlog = true
                 // patched into the snapshot taken before `up`: `up` also starts the service's
                 // dependencies, a container can be named other than its service, and another
                 // start may have run in between. The event states the app's whole state, so it
-                // states this. Unreadable, it states no images, which no registration matches.
+                // states this, over what was measured before: a container since removed (an
+                // exited one-shot service, after a prune) keeps the image it was measured with.
+                // Unreadable, it states no images, which no registration matches.
                 let images = match DockerComposeManager::get_container_images(&app_id).await {
-                    Ok(images) => images,
+                    Ok(now) => {
+                        let mut images = base_measurement.image_hash.clone();
+                        images.extend(now);
+                        images
+                    }
                     Err(e) => {
                         warn!(
                             task_id = %task_id,

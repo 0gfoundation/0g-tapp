@@ -1122,12 +1122,17 @@ at the KMS. "✅" means the boot chain matches a published image's digests; firm
 so scripts and CI can use it:
 
 - **0**: everything checked and clean.
-- **1**: a failure (a reconcile FAIL; in direct mode, a quote made for another request; more
-  than one KMS key for a material; a listed KMS key no event of the app names; an unpublished
-  image; a dev image on mainnet; a platform ✗).
+- **1**: a failure (a reconcile FAIL; an event log that does not replay to the quote's RTMR3;
+  in direct mode, a quote made for another request, evidence relayed from another connection,
+  claim events that contradict each other, an app resumed in a state this boot did not
+  measure, or trust anchors resumed differently; more than one KMS key for a material; a
+  listed KMS key no event of the app names; an unpublished image; a dev image on mainnet; a
+  platform ✗).
 - **2**: passed with a warning (unpinned AS, dev image off mainnet, a TCB trailing Intel's
   latest, reference values unavailable, KMS keys taken while the node did not check the KMS
-  against attestation).
+  against attestation; in chain mode, no `claim_config` event to check the owner against;
+  claimed config a restart could not carry over or read; in direct mode over TLS, evidence
+  naming no connection, or a node whose boot chain could not be checked).
 
 The **platform** line reads the TD itself out of the AS token, as the AS policy used to:
 a TD launched with **DEBUG** fails whatever else passes (its host can read and write its

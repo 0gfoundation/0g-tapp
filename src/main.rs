@@ -125,11 +125,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|k| k.node_urls.clone())
             .unwrap_or_default();
 
+        // What a configured claim takes effect with, persisted beside the owner so that a
+        // restarted process resumes it rather than finding none.
+        let claimed = tapp_server::ClaimedRuntimeConfig::state_path(&config).map(|path| {
+            (
+                path,
+                tapp_server::ClaimedRuntimeConfig {
+                    kbs_node_urls: kbs_urls.clone(),
+                    tls_key_source: config.server.tls_key_source.as_str().to_string(),
+                    scan_url: String::new(),
+                    scan_public_key: String::new(),
+                },
+            )
+        });
         match tapp_server::establish_owner_at_startup(
             pm,
             &measurement_service,
             config_owner,
             &kbs_urls,
+            claimed.as_ref().map(|(p, c)| (p.as_path(), c)),
         )
         .await
         {

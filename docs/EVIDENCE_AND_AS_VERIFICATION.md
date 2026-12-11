@@ -488,7 +488,7 @@ tapp.0g.com claim_config {"owner":"0x<owner>","kbs_node_urls":["…"],
 
 Reconciliation rules (add one step to §④):
 
-1. A **`claim_config` event must exist** in the event log (none → the node is ownerless or took an unmeasured path; reject);
+1. A **`claim_config` event must exist** in the event log (none → the node is ownerless or took an unmeasured path: the owner cannot be checked; tapp-cli warns, exit 2 — reject it where the owner matters);
 2. If there are multiple (e.g. config mode restarting across processes), **the `owner` of all `claim_config` events must be identical**;
 3. `owner` == the owner registered on-chain for this node (mismatch → the owner was squatted or the registration does not match; reject);
 4. `kbs_node_urls` / `scan_url` are for audit: which KMS cluster and which verifier the node claimed at the time. A later `update_trust_anchors` event (`update-trust-anchors`) carries the anchors in full after each change, so the newest of `claim_config` / `update_trust_anchors` is what the node uses now. (Whether a KMS key was taken over a checked connection is recorded in the key's own `get_secret_resource` event, not inferred from these.) Events from tapp-server before 0.9.0 also carry `chain_rpc_url` / `chain_contract_address`; they were a label only (nothing used them) and are no longer recorded — a node can be registered on more than one chain.
@@ -498,8 +498,8 @@ On every VM reboot the RTMRs are zeroed, the claim happens again, and it is meas
 A tapp-server restarted within the same boot measures what it read back instead: `claim_resumed` (the owner and anchors, which must repeat the claim / update before it) and `apps_resumed` (each app's owner and hashes, which must be the state after its last `start_app`/`start_service`/`stop_app` or the one before); anything else was written by something other than tapp-server (`verify-app` checks both).
 
 **`tapp-cli verify-app` already performs the rules in this section automatically** (v0.3.0+): in chain mode the reconcile line prints
-`owner✓/✗/?` (✓ = claim_config owner == on-chain owner; ✗ = mismatch, Result ❌; ? = no claim_config event,
-images predating 0.3). Since v0.9.0 it also compares the boot chain itself, locally, against the published
+`owner✓/✗/⚠️` (✓ = claim_config owner == on-chain owner; ✗ = mismatch, or claim events that contradict each other,
+Result ❌; ⚠️ = no claim_config event, so the owner is not checked — exit 2). Since v0.9.0 it also compares the boot chain itself, locally, against the published
 `verifier/reference-values/…/<env>.json` (read from the AS's signed token, as tappscan does) and names the image; on no match it
 prints the measured components in the reference-value JSON format, ready to publish.
 

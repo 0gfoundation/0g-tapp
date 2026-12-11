@@ -961,6 +961,7 @@ pub async fn establish_owner_at_startup(
     measurement_service: &Arc<measurement_service::MeasurementService>,
     config_owner: Option<&str>,
     kbs_node_urls: &[String],
+    claimed_config: Option<(&std::path::Path, &ClaimedRuntimeConfig)>,
 ) -> Result<Option<String>, String> {
     let config_owner = config_owner.map(permission::PermissionManager::normalize_address);
     let persisted = pm.load_persisted_owner();
@@ -996,13 +997,32 @@ pub async fn establish_owner_at_startup(
             })
             .to_string();
 
-            measurement_service
-                .extend_measurement(
-                    measurement_service::OPERATION_NAME_CLAIM_CONFIG,
-                    &measurement_data,
-                )
-                .await
-                .map_err(|e| format!("cannot measure the configured claim of {owner}: {e}"))?;
+            // Retried in this process before giving up: a failed extend leaves the attestation
+            // agent's write-ahead record behind, and the next measurement in this process
+            // replaces it, while a new process would recover it into the log under the wrong
+            // register index and RTMR3 would not replay again until a reboot.
+            let mut attempt = 0u32;
+            loop {
+                match measurement_service
+                    .extend_measurement(
+                        measurement_service::OPERATION_NAME_CLAIM_CONFIG,
+                        &measurement_data,
+                    )
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(e) if attempt < 5 => {
+                        attempt += 1;
+                        error!(error = %e, attempt, "Failed to measure the configured claim; retrying");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "cannot measure the configured claim of {owner}: {e}"
+                        ))
+                    }
+                }
+            }
         }
 
         pm.set_owner(owner).await;
@@ -1010,6 +1030,11 @@ pub async fn establish_owner_at_startup(
         if needs_measurement {
             if let Err(e) = pm.persist_owner().await {
                 tracing::warn!(error = %e, "Failed to persist owner at startup");
+            }
+            if let Some((path, claimed)) = claimed_config {
+                if let Err(e) = claimed.save(path) {
+                    tracing::warn!(error = %e, path = %path.display(), "Failed to persist the configured claim's config");
+                }
             }
         }
     }
