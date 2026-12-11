@@ -332,13 +332,88 @@ async fn detach_all(img: &Path) -> TappResult<()> {
     Ok(())
 }
 
+/// What an image's LUKS header says about it, read from the image's own bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LuksHeader {
+    uuid: String,
+    /// LUKS2 only; empty on LUKS1 or when unset.
+    label: String,
+}
+
+const LUKS_MAGIC: &[u8; 6] = b"LUKS\xba\xbe";
+const LUKS2_SECONDARY_MAGIC: &[u8; 6] = b"SKUL\xba\xbe";
+/// Where cryptsetup looks for a LUKS2 secondary header, should the primary be damaged.
+const LUKS2_SECONDARY_OFFSETS: [u64; 9] = [
+    0x4000, 0x8000, 0x10000, 0x20000, 0x40000, 0x80000, 0x100000, 0x200000, 0x400000,
+];
+
+/// The LUKS header of `img`, if it has one; `None` when there is no image or no header. Read
+/// from the file rather than asked of `cryptsetup isLuks`, whose "no" is also what any failure
+/// to run it looks like: what follows a "no" here is deleting or formatting the image, so it
+/// has to be a fact about the bytes. An error reading them is an error, never a "no".
+fn read_luks_header(img: &Path) -> std::io::Result<Option<LuksHeader>> {
+    use std::io::{Read, Seek, SeekFrom};
+    fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    }
+    fn text(b: &[u8]) -> String {
+        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        String::from_utf8_lossy(&b[..end]).into_owned()
+    }
+    let mut f = match std::fs::File::open(img) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Both LUKS1 and LUKS2 keep the UUID at 168..208; LUKS2 its label at 24..72.
+    let mut hdr = [0u8; 208];
+    if read_full(&mut f, &mut hdr)? == hdr.len() && &hdr[..6] == LUKS_MAGIC {
+        let v2 = u16::from_be_bytes([hdr[6], hdr[7]]) == 2;
+        return Ok(Some(LuksHeader {
+            uuid: text(&hdr[168..208]),
+            label: if v2 {
+                text(&hdr[24..72])
+            } else {
+                String::new()
+            },
+        }));
+    }
+    for offset in LUKS2_SECONDARY_OFFSETS {
+        f.seek(SeekFrom::Start(offset))?;
+        if read_full(&mut f, &mut hdr)? == hdr.len() && &hdr[..6] == LUKS2_SECONDARY_MAGIC {
+            return Ok(Some(LuksHeader {
+                uuid: text(&hdr[168..208]),
+                label: text(&hdr[24..72]),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+async fn luks_header(img: &Path) -> TappResult<Option<LuksHeader>> {
+    let img = img.to_path_buf();
+    tokio::task::spawn_blocking(move || read_luks_header(&img))
+        .await
+        .map_err(|e| err(format!("reading a LUKS header: {e}")))?
+        .map_err(|e| err(format!("cannot read the LUKS header: {e}")).into())
+}
+
 /// Whether `img` exists and holds a LUKS header.
 async fn is_luks(img: &Path) -> TappResult<bool> {
-    if !img.exists() {
-        return Ok(false);
-    }
-    let loop_dev = loop_device(img).await?;
-    Ok(quiet_success("cryptsetup", &["isLuks", &loop_dev]).await)
+    Ok(luks_header(img).await?.is_some())
+}
+
+/// The label a version-2 volume made by a move carries: which version-1 volume (by its LUKS
+/// UUID) its data came from. That one, and only that one, may be deleted beside it.
+fn moved_from_label(v1_uuid: &str) -> String {
+    format!("from-v1:{v1_uuid}")
 }
 
 /// Open an existing LUKS image under `mapper` (if not open already) and return the mapper
@@ -496,12 +571,35 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
         }
     };
 
-    let v2_luks = is_luks(&v2.img).await?;
-    if v2_luks {
+    if let Some(v2_header) = luks_header(&v2.img).await? {
+        // A version-1 image beside it is deleted only if it is the one this volume was moved
+        // from. Any other holds data of its own — most likely a tapp-server < 0.12.0 ran here
+        // after the move, found no `<app_id>.img`, and made a new one the app then wrote to —
+        // so the app starts on neither until someone chooses.
+        let retire = match luks_header(&v1.img).await? {
+            // No header: a creation interrupted before its format, holding nothing.
+            None => v1.img.exists(),
+            // A move that stopped after the version-2 volume was complete.
+            Some(h) if v2_header.label == moved_from_label(&h.uuid) => true,
+            Some(h) => {
+                return Err(err(format!(
+                    "app {app_id} has two encrypted volumes: {} (version 2) and {} (version 1, \
+                     LUKS UUID {}), and the version-2 volume was not moved from that one. Most \
+                     likely a tapp-server older than 0.12.0 ran on this node after the move and \
+                     made a new version-1 volume, which the app then wrote to. Neither is opened \
+                     or deleted. Decide which holds the data to keep; deleting {} starts the app \
+                     on the version-2 volume.",
+                    v2.img.display(),
+                    v1.img.display(),
+                    h.uuid,
+                    v1.img.display(),
+                ))
+                .into())
+            }
+        };
         let key2 = volume_key(keys, 2).await?;
         ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await?;
-        if v1.img.exists() {
-            // A move that stopped after the version-2 volume was complete.
+        if retire {
             retire_v1(app_id, &v1).await;
         }
         return Ok(());
@@ -589,6 +687,14 @@ async fn migrate(
     );
     info!(app_id, "moving the encrypted volume to a version-2 key");
 
+    // The new volume is labelled with the old one's UUID, so that a version-1 image found
+    // beside it later is deleted only if it is this one.
+    let v1_uuid = luks_header(&v1.img)
+        .await?
+        .ok_or_else(|| err(format!("{} has no LUKS header", v1.img.display())))?
+        .uuid;
+    let label = moved_from_label(&v1_uuid);
+
     let source = open_existing(&v1.img, &v1.mapper, key1).await?;
     run("mount", &["-o", "ro", &source, &from_str], None).await?;
 
@@ -619,6 +725,8 @@ async fn migrate(
             "--type",
             "luks2",
             "--batch-mode",
+            "--label",
+            &label,
             "--key-file",
             "-",
             &loop_dev,
@@ -742,7 +850,9 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
     // State-based, not history-based: format if not LUKS, open if no mapper,
     // mkfs if no filesystem. Each test is what makes the whole sequence
     // resumable after a crash at any point.
-    if !quiet_success("cryptsetup", &["isLuks", &loop_dev]).await {
+    // Formatting is what destroys data, so "not LUKS" is read from the image's bytes, not
+    // inferred from a tool that may simply have failed to run.
+    if !is_luks(img).await? {
         run(
             "cryptsetup",
             &[
@@ -802,8 +912,7 @@ pub async fn ensure_scratch(app_id: &str, key: &[u8]) -> TappResult<()> {
         // Reuse a crash-leftover attachment, as ensure_luks does.
         let loop_dev = loop_device(&img).await?;
         let key_hex = hex::encode(key);
-        let is_luks = quiet_success("cryptsetup", &["isLuks", &loop_dev]).await;
-        let stale = if !is_luks {
+        let stale = if !is_luks(&img).await? {
             true // interrupted format: nothing readable to preserve
         } else {
             // Exact gate: cryptsetup exit code 2 means "no key available with
@@ -1152,6 +1261,68 @@ mod tests {
         assert_eq!(plan(true, false, false), Plan::UseV1);
         assert_eq!(plan(false, false, true), Plan::CreateV2);
         assert_eq!(plan(false, false, false), Plan::UseV1);
+    }
+
+    #[test]
+    fn a_luks_header_is_read_from_the_bytes_and_only_bytes_say_there_is_none() {
+        let dir = std::env::temp_dir().join(format!("tapp-luks-hdr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let uuid = "3f0c2a5e-8d1b-4c6e-9a7f-1b2c3d4e5f60";
+        let header = |magic: &[u8; 6], version: u16, label: &str| {
+            let mut h = vec![0u8; 512];
+            h[..6].copy_from_slice(magic);
+            h[6..8].copy_from_slice(&version.to_be_bytes());
+            h[24..24 + label.len()].copy_from_slice(label.as_bytes());
+            h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+            h
+        };
+        let write = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let label = moved_from_label("11111111-2222-3333-4444-555555555555");
+        assert!(label.len() < 48, "fits the LUKS2 label field");
+        let luks2 = write("luks2", &header(LUKS_MAGIC, 2, &label));
+        assert_eq!(
+            read_luks_header(&luks2).unwrap(),
+            Some(LuksHeader {
+                uuid: uuid.into(),
+                label: label.clone()
+            })
+        );
+
+        // LUKS1 has no label; bytes 24.. are its cipher mode.
+        let luks1 = write("luks1", &header(LUKS_MAGIC, 1, "xts-plain64"));
+        assert_eq!(
+            read_luks_header(&luks1).unwrap(),
+            Some(LuksHeader {
+                uuid: uuid.into(),
+                label: String::new()
+            })
+        );
+
+        // A damaged primary header with an intact LUKS2 secondary is still a LUKS volume.
+        let mut damaged = vec![0u8; 0x4000];
+        damaged.extend(header(LUKS2_SECONDARY_MAGIC, 2, &label));
+        let damaged = write("damaged", &damaged);
+        assert_eq!(read_luks_header(&damaged).unwrap().unwrap().label, label);
+
+        // No header: zeros (a sparse image never formatted), a short file, no file.
+        assert_eq!(
+            read_luks_header(&write("zeros", &vec![0u8; 1 << 20])).unwrap(),
+            None
+        );
+        assert_eq!(read_luks_header(&write("short", b"LUKS")).unwrap(), None);
+        assert_eq!(read_luks_header(&dir.join("absent")).unwrap(), None);
+
+        // What cannot be read is an error, never "no header".
+        assert!(
+            read_luks_header(&dir).is_err(),
+            "a directory is not an image"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

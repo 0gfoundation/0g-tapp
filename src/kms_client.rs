@@ -413,6 +413,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn with_require_hybrid_a_node_answering_in_ecies_is_skipped_for_the_next() {
+        // An older node first, answering in ECIES; then one answering hybrid.
+        let old = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": "04cafebabe" })),
+            )
+            .mount(&old)
+            .await;
+        let hybrid = hex::encode([&tapp_common::hybrid_kem::MAGIC[..], &[1, 2, 3]].concat());
+        let new = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/app-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "encrypted_secret": hybrid })),
+            )
+            .mount(&new)
+            .await;
+
+        let nodes = vec![old.uri(), new.uri()];
+        let strict = KmsClient::new(nodes.clone(), &Default::default()).requiring_hybrid(true);
+        let (_, answer) = strict
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(answer.url, new.uri(), "the ECIES answer was passed over");
+
+        // Without the switch the first answer is taken, as before.
+        let lax = KmsClient::new(nodes, &Default::default());
+        let (_, answer) = lax
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap();
+        assert_eq!(answer.url, old.uri());
+
+        // Only ECIES anywhere: refused, and the error says why.
+        let only_old = KmsClient::new(vec![old.uri()], &Default::default()).requiring_hybrid(true);
+        let e = only_old
+            .get_encrypted_secret(&req("myapp", "", None, 1), &no_sign)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("require_hybrid"), "{e}");
+    }
+
+    #[tokio::test]
     async fn test_all_nodes_fail() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -859,8 +907,8 @@ pub struct KmsClient {
     /// told which verifier to believe cannot invent one — but it is the weaker mode and
     /// says so in the logs.
     pins: Option<tokio::sync::Mutex<PinSource>>,
-    /// `[kbs] require_hybrid`: refuse an answer in ECIES alone. Applied by the caller, which
-    /// holds the keys to open the answer with.
+    /// `[kbs] require_hybrid`: refuse an answer in ECIES alone. A node that gives one is
+    /// skipped for the next; the caller, which holds the keys to open the answer, checks again.
     require_hybrid: bool,
 }
 
@@ -1181,6 +1229,17 @@ impl KmsClient {
                         }
                         let bytes = hex::decode(body.encrypted_secret.trim_start_matches("0x"))
                             .map_err(|e| anyhow!("KMS {} invalid hex: {}", url, e))?;
+                        // `[kbs] require_hybrid`: an answer in ECIES alone is this node's (one
+                        // that predates hybrid, or one pushed back to ECIES on the way), not the
+                        // cluster's, so another node is asked. The caller checks again.
+                        if self.require_hybrid && !tapp_common::hybrid_kem::is_hybrid(&bytes) {
+                            last_err = anyhow!(
+                                "KMS {} answered in ECIES alone, and [kbs] require_hybrid is on",
+                                url
+                            );
+                            tracing::warn!(url = %url, "KMS answered in ECIES alone, skipping node (require_hybrid)");
+                            break;
+                        }
                         // Pinned only means anything over TLS: to a plain-http node the same
                         // client sends the request with no handshake to check.
                         let tls =

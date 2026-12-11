@@ -137,7 +137,10 @@ way, and an existing one is **moved at the app's next start** — its files copi
 volume under the new key (a new LUKS volume key as well), the old image deleted. The copy needs
 free space on the data disk for what the volume holds; without it, or without a version-2 key,
 the volume stays on version 1 with a warning and a later start tries again. Once on version 2
-it never goes back. The image is `<app_id>.v2.img` (version 1: `<app_id>.img`). A copy of the
+it never goes back. The image is `<app_id>.v2.img` (version 1: `<app_id>.img`). Do not run a
+tapp-server older than 0.12.0 on a node whose volumes have moved: it does not know the version-2
+image, makes a new, empty `<app_id>.img` and starts the app on that. 0.12.0 then finds two volumes
+and starts the app on neither until someone deletes the one not to keep. A copy of the
 old image someone kept still opens with the old key: version 2 protects what is written from
 then on.
 

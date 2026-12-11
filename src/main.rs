@@ -186,9 +186,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always serve TCP on bind_address. When unix_socket_path is set, ADDITIONALLY
     // serve the same service on a Unix domain socket — so same-host clients (e.g. a
     // Docker container fetching its key via get-app-secret-key) can use the socket
-    // while remote clients keep using TCP :50051. Both listeners share the service;
-    // each keeps its native connect-info, so remote_addr()-based local-only checks
-    // behave correctly (TCP => Some(ip), Unix socket => None).
+    // while remote clients keep using TCP :50051. Both listeners share the service.
+    // Local-only checks look for the Unix socket's own UdsConnectInfo, never at
+    // remote_addr() being None: the bound-TLS listener (:50052) has no TCP connect-info
+    // either, so remote_addr() is None there too (see bound_tls/server.rs).
     let addr: SocketAddr = bind_address
         .parse()
         .map_err(|e| format!("Invalid bind address '{}': {}", bind_address, e))?;
