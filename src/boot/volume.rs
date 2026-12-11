@@ -576,13 +576,12 @@ async fn volume_key(keys: &super::VolumeKeys, version: u32) -> TappResult<Vec<u8
     })
 }
 
-/// What to do with an app's encrypted volume, from what is on disk and whether the KMS gave a
-/// version-2 key. A pure function, so the rule that matters — a volume on version 2 never
-/// goes back to version 1 — is checked without root.
+/// What to do with an app's encrypted volume that has no version-2 image yet, from whether the
+/// version-1 one is a LUKS volume and whether the KMS gave a version-2 key. A version-2 volume
+/// is opened as one before this is asked (see [`ensure_encrypted`]), and a failure to get its
+/// key fails the start: a volume on version 2 never goes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Plan {
-    /// Open the version-2 volume; a failure to get its key fails the start.
-    OpenV2,
     /// Copy the version-1 volume into a new version-2 volume, then open that.
     Migrate,
     /// Open (or create) the version-1 volume: the KMS gave no version-2 key.
@@ -591,12 +590,11 @@ enum Plan {
     CreateV2,
 }
 
-fn plan(v1_luks: bool, v2_luks: bool, have_key2: bool) -> Plan {
-    match (v2_luks, v1_luks, have_key2) {
-        (true, _, _) => Plan::OpenV2,
-        (false, true, true) => Plan::Migrate,
-        (false, false, true) => Plan::CreateV2,
-        (false, _, false) => Plan::UseV1,
+fn plan(v1_luks: bool, have_key2: bool) -> Plan {
+    match (v1_luks, have_key2) {
+        (true, true) => Plan::Migrate,
+        (false, true) => Plan::CreateV2,
+        (_, false) => Plan::UseV1,
     }
 }
 
@@ -742,7 +740,7 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
             None
         }
     };
-    match plan(v1_luks, false, key2.is_some()) {
+    match plan(v1_luks, key2.is_some()) {
         Plan::Migrate if can_migrate => {
             let key2 = key2.expect("planned with a version-2 key");
             let key1 = volume_key(keys, 1).await?;
@@ -784,7 +782,6 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
             let key2 = key2.expect("planned with a version-2 key");
             ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await
         }
-        Plan::OpenV2 => unreachable!("handled above"),
     }
 }
 
@@ -1427,19 +1424,12 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_on_version_2_never_goes_back_and_one_on_version_1_moves_when_it_can() {
-        // (v1 is LUKS, v2 is LUKS, the KMS gave a version-2 key)
-        for v1 in [false, true] {
-            for key2 in [false, true] {
-                // Whatever else: a version-2 volume is opened as one, and without its key the
-                // start fails rather than falling back to the version-1 image.
-                assert_eq!(plan(v1, true, key2), Plan::OpenV2);
-            }
-        }
-        assert_eq!(plan(true, false, true), Plan::Migrate);
-        assert_eq!(plan(true, false, false), Plan::UseV1);
-        assert_eq!(plan(false, false, true), Plan::CreateV2);
-        assert_eq!(plan(false, false, false), Plan::UseV1);
+    fn a_volume_on_version_1_moves_when_it_can() {
+        // (v1 is LUKS, the KMS gave a version-2 key). A version-2 volume never gets here.
+        assert_eq!(plan(true, true), Plan::Migrate);
+        assert_eq!(plan(true, false), Plan::UseV1);
+        assert_eq!(plan(false, true), Plan::CreateV2);
+        assert_eq!(plan(false, false), Plan::UseV1);
     }
 
     #[test]

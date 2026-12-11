@@ -310,14 +310,35 @@ impl MetadataLog {
                 .unwrap_or_default(),
         )
     }
+    /// Looked up by key, not by copying the app's whole log per call: an app can hold
+    /// thousands of commitments, and a verifier asks once for each.
     pub fn contains(
         &self,
         app_id: &str,
         commitment: &KeyCommitment,
         identity: Option<&KeyIdentity>,
     ) -> bool {
-        let (ids, refs) = self.of(app_id);
-        refs.contains(commitment) && identity.is_none_or(|id| ids.contains(id))
+        let has_ref = self
+            .commitments
+            .get(app_id)
+            .and_then(|m| m.get(&Self::commitment_key(commitment)))
+            .is_some_and(|c| c == commitment);
+        has_ref
+            && identity.is_none_or(|id| {
+                let key = (
+                    id.role.clone(),
+                    id.algorithm.clone(),
+                    id.public_key.clone(),
+                    id.key_ref
+                        .as_ref()
+                        .map(|r| r.commitment.clone())
+                        .unwrap_or_default(),
+                );
+                self.identities
+                    .get(app_id)
+                    .and_then(|m| m.get(&key))
+                    .is_some_and(|x| x == id)
+            })
     }
     pub fn restore(cc_eventlog: &str) -> anyhow::Result<Self> {
         let mut log = Self::default();

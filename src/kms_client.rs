@@ -585,8 +585,10 @@ impl KeyRequest<'_> {
     fn signed(&self, sign: Sign<'_>) -> Result<KmsRequest<'_>> {
         let timestamp = chrono::Utc::now().timestamp();
         let nonce = hex::encode(rand::random::<[u8; 16]>());
-        let material = hex::decode(self.material.trim_start_matches("0x"))
-            .map_err(|_| anyhow!("material is not hex"))?;
+        // The one definition of how material reads (as the evidence and the KMS read it).
+        let material = tapp_common::report_data::check_material(self.material)
+            .and_then(|hex| hex::decode(hex).map_err(|e| e.to_string()))
+            .map_err(|e| anyhow!("material: {e}"))?;
         let signature = sign(format!("GetSecretResource:{timestamp}").as_bytes())?;
         let request_signature = sign(
             full_request_message(
