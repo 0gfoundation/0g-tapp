@@ -26,6 +26,7 @@
 //! Checking a binding — exporter, app and key — is `verify::ConnectionBinding`.
 
 pub mod client;
+pub mod clients;
 pub mod grpc;
 pub mod http;
 pub mod server;

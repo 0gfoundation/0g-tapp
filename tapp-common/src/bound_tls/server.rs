@@ -35,6 +35,11 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// of clients that connect and never finish costs at most this many sockets and tasks.
 pub const MAX_PENDING_HANDSHAKES: usize = 1024;
 
+/// Handshakes one client (an IP address; IPv6 by its /64) may have in progress at once, so
+/// that filling [`MAX_PENDING_HANDSHAKES`] with silent connections takes many clients rather
+/// than one. A real handshake is over in a round trip or two, so this is generous.
+pub const MAX_PENDING_HANDSHAKES_PER_CLIENT: usize = 64;
+
 /// What is known about an accepted connection, and — for tonic — put into the extensions of
 /// every request that arrives on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +172,7 @@ pub fn incoming(
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let acceptor = TlsAcceptor::from(config);
     let pending = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES));
+    let shares = super::clients::PerClient::new(MAX_PENDING_HANDSHAKES_PER_CLIENT);
     tokio::spawn(async move {
         loop {
             let (tcp, remote) = tokio::select! {
@@ -181,6 +187,11 @@ pub fn incoming(
                 },
                 _ = tx.closed() => break,
             };
+            // This client's share first, so that it cannot hold others' slots.
+            let Some(share) = shares.take(super::clients::Client::of(Some(remote))) else {
+                debug!(%remote, "tls listener: this client has its share of handshakes in progress; closing");
+                continue;
+            };
             let Ok(slot) = pending.clone().try_acquire_owned() else {
                 debug!(%remote, "tls listener: too many handshakes in progress; closing");
                 continue;
@@ -189,7 +200,7 @@ pub fn incoming(
             tokio::spawn(async move {
                 let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, accept_one(&acceptor, tcp));
                 let done = handshake.await;
-                drop(slot);
+                drop((slot, share));
                 match done {
                     Ok(Ok(stream)) => {
                         let _ = tx.send(Ok(stream)).await;
@@ -359,6 +370,40 @@ pub(crate) mod tests {
             matches!(next, Ok(Some(Ok(_)))),
             "the second client must be accepted while the first stalls"
         );
+    }
+
+    #[tokio::test]
+    async fn one_client_cannot_hold_every_handshake_slot() {
+        let (cert, key) = identity();
+        let (url, incoming) = listen(&cert, &key).await;
+        let mut incoming = Box::pin(incoming);
+        let addr: SocketAddr = url.trim_start_matches("https://").parse().unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..MAX_PENDING_HANDSHAKES_PER_CLIENT {
+            silent.push(TcpStream::connect(addr).await.unwrap()); // never handshake
+        }
+        // The same client once more: closed unanswered.
+        let refused = tokio::time::timeout(Duration::from_secs(5), dial(&url)).await;
+        assert!(
+            matches!(refused, Ok(Err(_))),
+            "a client holding its share of handshakes gets no more"
+        );
+        // Another client is unaffected (Linux routes all of 127/8 to loopback; skipped where
+        // another loopback address cannot be bound).
+        let other = tokio::net::TcpSocket::new_v4().unwrap();
+        if other.bind("127.0.0.2:0".parse().unwrap()).is_ok() {
+            let tcp = other.connect(addr).await.unwrap();
+            let config = Arc::new(client::config(&crate::bound_tls::Peer::Any, &[]).unwrap());
+            let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+            let mut tls = tokio_rustls::TlsConnector::from(config)
+                .connect(name, tcp)
+                .await
+                .expect("another client completes its handshake");
+            tls.write_all(b"x").await.unwrap();
+            let next = tokio::time::timeout(Duration::from_secs(5), incoming.next()).await;
+            assert!(matches!(next, Ok(Some(Ok(_)))));
+        }
+        drop(silent);
     }
 
     #[test]

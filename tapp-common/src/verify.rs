@@ -565,67 +565,172 @@ fn alg_size(alg: u16) -> usize {
     }
 }
 
+/// RTMR3 (48 bytes) from a TDX quote: the same bytes the AS verified.
+fn quote_rtmr3(quote_b64: &str) -> Result<Vec<u8>> {
+    let q = B64
+        .decode(quote_b64)
+        .map_err(|e| anyhow!("quote b64: {}", e))?;
+    if q.len() < 2 {
+        return Err(anyhow!("quote too short"));
+    }
+    let hdr = match u16::from_le_bytes([q[0], q[1]]) {
+        4 => 48,
+        5 => 54,
+        v => return Err(anyhow!("unsupported quote version {}", v)),
+    };
+    // rtmr0..3 are body[328..520], report_data body[520..584].
+    q.get(hdr + 472..hdr + 520)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| anyhow!("quote body out of range"))
+}
+
+const EV_NO_ACTION: u32 = 0x3;
+const EV_EVENT_TAG: u32 = 0x6;
+/// The tagged-event id the attestation agent writes its events under: ASCII "AAEL".
+const AAEL_TAGGED_EVENT_ID: u32 = 0x4141454c;
+/// The event-log register index of RTMR3, where runtime events are extended (the attestation
+/// agent's PCR 17).
+const RTMR3_MR_INDEX: u32 = 4;
+const TPM_ALG_SHA384: u16 = 0xc;
+
+/// One event of a TCG2 (crypto-agile) event log.
+struct TcgEvent<'a> {
+    mr: u32,
+    event_type: u32,
+    sha384: Option<&'a [u8]>,
+    data: &'a [u8],
+}
+
+/// The events of a TCG2 event log after its spec-ID header. The walk ends where the AS's parser
+/// ends — at a header whose register index and type are all ones (the attestation agent's end
+/// marker) or all zeros — or at the first event that does not fit. What follows is not read.
+fn tcg_events(log: &[u8]) -> Vec<TcgEvent<'_>> {
+    let u32le = |o: usize| {
+        log.get(o..o.checked_add(4)?)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut out = Vec::new();
+    // spec-ID event: pcr(4) + type(4) + sha1(20) + size(4) + data
+    let Some(ds) = u32le(28) else { return out };
+    let mut o = 32usize.saturating_add(ds as usize);
+    'events: loop {
+        let (Some(mr), Some(et), Some(cnt)) = (u32le(o), u32le(o + 4), u32le(o + 8)) else {
+            break;
+        };
+        if (mr == u32::MAX && et == u32::MAX) || (mr == 0 && et == 0) {
+            break;
+        }
+        let mut p = o + 12;
+        let mut sha384 = None;
+        for _ in 0..cnt {
+            let Some(alg) = log.get(p..p + 2).map(|b| u16::from_le_bytes([b[0], b[1]])) else {
+                break 'events;
+            };
+            let Some(digest) = log.get(p + 2..p + 2 + alg_size(alg)) else {
+                break 'events;
+            };
+            if alg == TPM_ALG_SHA384 {
+                sha384 = Some(digest);
+            }
+            p += 2 + digest.len();
+        }
+        let Some(dl) = u32le(p) else { break };
+        let Some(data) = log.get(p + 4..(p + 4).saturating_add(dl as usize)) else {
+            break;
+        };
+        out.push(TcgEvent {
+            mr,
+            event_type: et,
+            sha384,
+            data,
+        });
+        o = p + 4 + data.len();
+    }
+    out
+}
+
+/// The text of every `tapp.0g.com …` event in the log that the attestation agent wrote to
+/// RTMR3 (its tag, its register) and whose SHA-384 digest is that of its own bytes. That RTMR3
+/// was extended with exactly these digests is [`rtmr3_replays`]'s to say. Anything else that
+/// claims to be a tapp event — after the end of the log, under another tag or register, or
+/// with a digest of something else — is not read.
+fn tapp_texts(log: &[u8]) -> Vec<&str> {
+    use sha2::{Digest, Sha384};
+    tcg_events(log)
+        .into_iter()
+        .filter_map(|e| {
+            if e.mr != RTMR3_MR_INDEX || e.event_type != EV_EVENT_TAG || e.data.len() < 8 {
+                return None;
+            }
+            let tag = u32::from_le_bytes([e.data[0], e.data[1], e.data[2], e.data[3]]);
+            let size = u32::from_le_bytes([e.data[4], e.data[5], e.data[6], e.data[7]]) as usize;
+            if tag != AAEL_TAGGED_EVENT_ID || size != e.data.len() - 8 {
+                return None;
+            }
+            // The attestation agent extends SHA-384 of the whole tagged event.
+            if e.sha384 != Some(&Sha384::digest(e.data)[..]) {
+                return None;
+            }
+            let text = std::str::from_utf8(&e.data[8..]).ok()?;
+            text.starts_with("tapp.0g.com ").then_some(text)
+        })
+        .collect()
+}
+
+/// Whether the log's RTMR3 events, replayed, give the RTMR3 the quote states. Every tapp event
+/// this module reads is one of them, so when they do, each was measured — whatever any other
+/// parser, the AS's included, made of the log's bytes. Without it, bytes the AS did not read
+/// (after its end marker, say) could be read here as events.
+pub(crate) fn rtmr3_replays(cc_eventlog_b64: &str, quote_b64: &str) -> Result<()> {
+    use sha2::{Digest, Sha384};
+    let log = B64
+        .decode(cc_eventlog_b64)
+        .map_err(|e| anyhow!("eventlog b64: {}", e))?;
+    let mut rtmr = [0u8; 48];
+    for e in tcg_events(&log) {
+        if e.mr != RTMR3_MR_INDEX || e.event_type == EV_NO_ACTION {
+            continue;
+        }
+        let digest = e
+            .sha384
+            .ok_or_else(|| anyhow!("an RTMR3 event in the log has no SHA-384 digest"))?;
+        let mut h = Sha384::new();
+        h.update(rtmr);
+        h.update(digest);
+        rtmr.copy_from_slice(&h.finalize());
+    }
+    let quoted = quote_rtmr3(quote_b64)?;
+    if rtmr[..] == quoted[..] {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "the event log does not replay to the quoted RTMR3 ({}… from the log, {}… quoted)",
+            hex::encode(&rtmr[..8]),
+            hex::encode(&quoted[..8.min(quoted.len())])
+        ))
+    }
+}
+
 /// Parse the cc_eventlog (TCG2) and return the latest successful `start_app` measurement
 /// for `app_id` (from the `tapp.0g.com start_app {…}` EV_EVENT_TAG runtime events).
 fn latest_successful_start(cc_eventlog_b64: &str, app_id: &str) -> Result<Option<StartAppMeasure>> {
-    let log = B64.decode(cc_eventlog_b64).map_err(|e| anyhow!("eventlog b64: {}", e))?;
-    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-
-    // skip SpecID event: pcr(4)+type(4)+sha1(20)+size(4)+data
-    let mut o = 8 + 20;
-    if o + 4 > log.len() {
-        return Ok(None);
-    }
-    let ds = u32le(&log[o..o + 4]);
-    o += 4 + ds;
-
+    let log = B64
+        .decode(cc_eventlog_b64)
+        .map_err(|e| anyhow!("eventlog b64: {}", e))?;
     let mut last: Option<StartAppMeasure> = None;
-    while o + 12 <= log.len() {
-        o += 4; // pcrIndex
-        let et = u32le(&log[o..o + 4]);
-        o += 4;
-        let cnt = u32le(&log[o..o + 4]);
-        o += 4;
-        for _ in 0..cnt {
-            if o + 2 > log.len() {
-                return Ok(last);
-            }
-            let alg = u16::from_le_bytes([log[o], log[o + 1]]);
-            o += 2 + alg_size(alg);
-        }
-        if o + 4 > log.len() {
-            break;
-        }
-        let dl = u32le(&log[o..o + 4]);
-        o += 4;
-        if o + dl > log.len() {
-            break;
-        }
-        let data = &log[o..o + dl];
-        o += dl;
-
-        if et == 0x6 && dl >= 8 {
-            let tsz = u32le(&data[4..8]);
-            if 8 + tsz <= data.len() {
-                if let Ok(text) = std::str::from_utf8(&data[8..8 + tsz]) {
-                    if let Some(payload) = text.strip_prefix("tapp.0g.com start_app ") {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-                            if v["app_id"].as_str() == Some(app_id)
-                                && v["result"].as_str() == Some("success")
-                            {
-                                last = Some(StartAppMeasure {
-                                    compose_hash: v["compose_hash"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .to_string(),
-                                    volumes_hash: json_str_map(&v["volumes_hash"]),
-                                    image_hash: json_str_map(&v["image_hash"]),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+    for text in tapp_texts(&log) {
+        let Some(payload) = text.strip_prefix("tapp.0g.com start_app ") else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        if v["app_id"].as_str() == Some(app_id) && v["result"].as_str() == Some("success") {
+            last = Some(StartAppMeasure {
+                compose_hash: v["compose_hash"].as_str().unwrap_or("").to_string(),
+                volumes_hash: json_str_map(&v["volumes_hash"]),
+                image_hash: json_str_map(&v["image_hash"]),
+            });
         }
     }
     Ok(last)
@@ -638,44 +743,17 @@ fn latest_successful_start(cc_eventlog_b64: &str, app_id: &str) -> Result<Option
 ///   Err(msg)        — events found but inconsistent owners
 fn eventlog_claim_config_owner(cc_eventlog_b64: &str) -> Result<Option<String>> {
     let log = B64.decode(cc_eventlog_b64).map_err(|e| anyhow!("eventlog b64: {}", e))?;
-    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-
-    let mut o = 8 + 20;
-    if o + 4 > log.len() { return Ok(None); }
-    let ds = u32le(&log[o..o + 4]);
-    o += 4 + ds;
-
     let mut owners: Vec<String> = Vec::new();
-    while o + 12 <= log.len() {
-        o += 4;
-        let et = u32le(&log[o..o + 4]); o += 4;
-        let cnt = u32le(&log[o..o + 4]); o += 4;
-        for _ in 0..cnt {
-            if o + 2 > log.len() { return Ok(owners.into_iter().next()); }
-            let alg = u16::from_le_bytes([log[o], log[o + 1]]);
-            o += 2 + alg_size(alg);
-        }
-        if o + 4 > log.len() { break; }
-        let dl = u32le(&log[o..o + 4]); o += 4;
-        if o + dl > log.len() { break; }
-        let data = &log[o..o + dl]; o += dl;
-
-        if et == 0x6 && dl >= 8 {
-            let tsz = u32le(&data[4..8]);
-            if 8 + tsz <= data.len() {
-                if let Ok(text) = std::str::from_utf8(&data[8..8 + tsz]) {
-                    // A resumed claim states the owner a restarted process took over: it
-                    // must be the one claimed, or the state file was changed in between.
-                    let payload = text
-                        .strip_prefix("tapp.0g.com claim_config ")
-                        .or_else(|| text.strip_prefix("tapp.0g.com claim_resumed "));
-                    if let Some(payload) = payload {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-                            if let Some(owner) = v["owner"].as_str() {
-                                owners.push(owner.to_lowercase());
-                            }
-                        }
-                    }
+    for text in tapp_texts(&log) {
+        // A resumed claim states the owner a restarted process took over: it must be the one
+        // claimed, or the state file was changed in between.
+        let payload = text
+            .strip_prefix("tapp.0g.com claim_config ")
+            .or_else(|| text.strip_prefix("tapp.0g.com claim_resumed "));
+        if let Some(payload) = payload {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                if let Some(owner) = v["owner"].as_str() {
+                    owners.push(owner.to_lowercase());
                 }
             }
         }
@@ -692,8 +770,36 @@ fn eventlog_claim_config_owner(cc_eventlog_b64: &str) -> Result<Option<String>> 
 
 /// Every `tapp.0g.com <operation> <json>` event with the given operation, in log order.
 ///
-/// (The TCG walk here is a fourth copy of the same loop. Left duplicated rather than
-/// refactoring three working parsers as a side effect of adding a feature.)
+/// A runtime event log as the attestation agent writes one — the spec-ID header, then each
+/// text as an AAEL-tagged event in RTMR3 under its SHA-384 digest — in base64, and the RTMR3
+/// it replays to. For the tests, here and in tapp-server, of what reads such logs.
+#[doc(hidden)]
+pub fn aa_event_log_for_tests(texts: &[String]) -> (String, [u8; 48]) {
+    use sha2::{Digest, Sha384};
+    let mut log = vec![0u8; 28];
+    log.extend_from_slice(&0u32.to_le_bytes());
+    let mut rtmr = [0u8; 48];
+    for text in texts {
+        let mut data = AAEL_TAGGED_EVENT_ID.to_le_bytes().to_vec();
+        data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        data.extend_from_slice(text.as_bytes());
+        let digest = Sha384::digest(&data);
+        log.extend_from_slice(&RTMR3_MR_INDEX.to_le_bytes());
+        log.extend_from_slice(&EV_EVENT_TAG.to_le_bytes());
+        log.extend_from_slice(&1u32.to_le_bytes());
+        log.extend_from_slice(&TPM_ALG_SHA384.to_le_bytes());
+        log.extend_from_slice(&digest);
+        log.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        log.extend_from_slice(&data);
+        let mut h = Sha384::new();
+        h.update(rtmr);
+        h.update(digest);
+        rtmr.copy_from_slice(&h.finalize());
+    }
+    (B64.encode(log), rtmr)
+}
+
+/// Read through [`tapp_texts`], like every reader of the log here.
 pub(crate) fn eventlog_tapp_events(cc_eventlog_b64: &str, operation: &str) -> Result<Vec<serde_json::Value>> {
     Ok(eventlog_tapp_events_of(cc_eventlog_b64, &[operation])?
         .into_iter()
@@ -707,52 +813,13 @@ fn eventlog_tapp_events_of(
     operations: &[&str],
 ) -> Result<Vec<(String, serde_json::Value)>> {
     let log = B64.decode(cc_eventlog_b64).map_err(|e| anyhow!("eventlog b64: {}", e))?;
-    let u32le = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
-
     let mut out = Vec::new();
-    let mut o = 8 + 20;
-    if o + 4 > log.len() {
-        return Ok(out);
-    }
-    let ds = u32le(&log[o..o + 4]);
-    o += 4 + ds;
-
-    while o + 12 <= log.len() {
-        o += 4;
-        let et = u32le(&log[o..o + 4]);
-        o += 4;
-        let cnt = u32le(&log[o..o + 4]);
-        o += 4;
-        for _ in 0..cnt {
-            if o + 2 > log.len() {
-                return Ok(out);
-            }
-            let alg = u16::from_le_bytes([log[o], log[o + 1]]);
-            o += 2 + alg_size(alg);
-        }
-        if o + 4 > log.len() {
-            break;
-        }
-        let dl = u32le(&log[o..o + 4]);
-        o += 4;
-        if o + dl > log.len() {
-            break;
-        }
-        let data = &log[o..o + dl];
-        o += dl;
-
-        if et == 0x6 && dl >= 8 {
-            let tsz = u32le(&data[4..8]);
-            if 8 + tsz <= data.len() {
-                if let Ok(text) = std::str::from_utf8(&data[8..8 + tsz]) {
-                    for op in operations {
-                        let prefix = format!("tapp.0g.com {} ", op);
-                        if let Some(payload) = text.strip_prefix(prefix.as_str()) {
-                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-                                out.push((op.to_string(), v));
-                            }
-                        }
-                    }
+    for text in tapp_texts(&log) {
+        for op in operations {
+            let prefix = format!("tapp.0g.com {} ", op);
+            if let Some(payload) = text.strip_prefix(prefix.as_str()) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
+                    out.push((op.to_string(), v));
                 }
             }
         }
@@ -1876,8 +1943,12 @@ async fn evaluate_direct(
             v.boot_executables = av.executables;
             v.boot_measurements = av.measured.as_reference_pairs();
             v.boot_chain = crate::refvalues::identify(&av.measured, check.refs);
-            v.replay_ok = av.replay_mismatches == 0;
+            let rtmr3 = rtmr3_replays(cc_b64, quote_b64);
+            v.replay_ok = av.replay_mismatches == 0 && rtmr3.is_ok();
             v.td_debug = av.td_debug;
+            if let Err(e) = rtmr3 {
+                v.note = format!("{}{e}; ", v.note);
+            }
         }
         Err(e) => v.note = format!("{}AS: {}", v.note, e),
     }
@@ -2078,11 +2149,14 @@ impl AppRecord {
             .await?
             .into_iter()
             .collect();
-        let owner = onchain::get_app_owner(rpc_url, contract, app_id)
-            .await
-            .ok()
-            .map(|a| format!("0x{:x}", a))
-            .unwrap_or_default();
+        // An owner that cannot be read is an error, not an empty one: an empty owner would
+        // match any claim.
+        let owner = format!(
+            "0x{:x}",
+            onchain::get_app_owner(rpc_url, contract, app_id)
+                .await
+                .map_err(|e| anyhow!("cannot read the app's on-chain owner: {e}"))?
+        );
         Ok(Self {
             app_id: app_id.to_string(),
             images,
@@ -2164,13 +2238,17 @@ async fn evaluate_node(
             v.boot_executables = av.executables;
             v.boot_measurements = av.measured.as_reference_pairs();
             v.boot_chain = crate::refvalues::identify(&av.measured, check.refs);
-            v.replay_ok = av.replay_mismatches == 0;
+            let rtmr3 = rtmr3_replays(cc_b64, quote_b64);
+            v.replay_ok = av.replay_mismatches == 0 && rtmr3.is_ok();
             v.td_debug = av.td_debug;
-            if !v.replay_ok {
+            if av.replay_mismatches > 0 {
                 v.note = format!(
                     "{}{} measured tapp events do not hash to what was extended; ",
                     v.note, av.replay_mismatches
                 );
+            }
+            if let Err(e) = rtmr3 {
+                v.note = format!("{}{e}; ", v.note);
             }
         }
         Err(e) => v.note = format!("{}AS: {}", v.note, e),
@@ -2209,14 +2287,16 @@ async fn evaluate_node(
     // ④c reconcile claim_config owner vs on-chain app owner
     match eventlog_claim_config_owner(cc_b64) {
         Ok(Some(claimed)) => {
-            if app.owner.is_empty() || claimed == app.owner.to_lowercase() {
+            if claimed == app.owner.to_lowercase() {
                 v.owner_claim = Some(Ok(claimed));
             } else {
                 v.owner_claim = Some(Err(claimed));
             }
         }
         Ok(None) => {} // no claim_config event — leave owner_claim as None
-        Err(e) => v.note = format!("{}claim_config: {}", v.note, e),
+        // Claims naming different owners: a restarted process took over a state file that
+        // was changed in between. That is a failed owner check, not a note.
+        Err(e) => v.owner_claim = Some(Err(e.to_string())),
     }
 
     if let Ok(anchors) = eventlog_trust_anchors(cc_b64) {
@@ -2323,31 +2403,11 @@ mod tests {
 
     /// A TCG2 event log carrying the given `tapp.0g.com <op> <json>` events, in order.
     fn tcg_log(events: &[(&str, &str)]) -> String {
-        let mut log = Vec::new();
-        // SpecID header: the parser skips 8 + 20 bytes then a length-prefixed blob.
-        log.extend_from_slice(&0u32.to_le_bytes()); // pcrIndex
-        log.extend_from_slice(&3u32.to_le_bytes()); // EV_NO_ACTION
-        log.extend_from_slice(&[0u8; 20]); // SHA1 digest
-        let spec = b"Spec ID Event03\0";
-        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-        log.extend_from_slice(spec);
-
-        for (op, json) in events {
-            let text = format!("tapp.0g.com {} {}", op, json);
-            let mut data = Vec::new();
-            data.extend_from_slice(&0u32.to_le_bytes()); // tagId
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-
-            log.extend_from_slice(&4u32.to_le_bytes()); // pcrIndex
-            log.extend_from_slice(&6u32.to_le_bytes()); // EV_EVENT_TAG
-            log.extend_from_slice(&1u32.to_le_bytes()); // one digest
-            log.extend_from_slice(&0xcu16.to_le_bytes()); // SHA-384
-            log.extend_from_slice(&[0u8; 48]);
-            log.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            log.extend_from_slice(&data);
-        }
-        B64.encode(log)
+        let texts: Vec<String> = events
+            .iter()
+            .map(|(op, json)| format!("tapp.0g.com {} {}", op, json))
+            .collect();
+        aa_event_log_for_tests(&texts).0
     }
 
     fn anchors_event(scan: &str, kbs: &[&str]) -> String {
@@ -3050,21 +3110,7 @@ mod resumed_claim_tests {
 
     /// A minimal CCEL: the header the walkers skip, then one tapp event per entry.
     pub(super) fn log_of(events: &[String]) -> String {
-        let mut b = vec![0u8; 28];
-        b.extend_from_slice(&0u32.to_le_bytes());
-        for text in events {
-            b.extend_from_slice(&3u32.to_le_bytes()); // pcr
-            b.extend_from_slice(&6u32.to_le_bytes()); // EV_EVENT_TAG
-            b.extend_from_slice(&1u32.to_le_bytes()); // one digest
-            b.extend_from_slice(&0x0cu16.to_le_bytes());
-            b.extend_from_slice(&[0u8; 48]);
-            let mut data = vec![0u8; 4];
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-            b.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            b.extend_from_slice(&data);
-        }
-        B64.encode(b)
+        aa_event_log_for_tests(events).0
     }
 
     fn ev(op: &str, owner: &str, scan: &str) -> String {
@@ -3587,5 +3633,123 @@ mod connection_binding_tests {
             of(&OURS.to_hex(), Some("app"), None),
             ConnectionBinding::NotChecked
         );
+    }
+}
+
+#[cfg(test)]
+mod event_log_tests {
+    use super::*;
+
+    fn start(compose: &str) -> String {
+        format!(
+            r#"tapp.0g.com start_app {{"app_id":"a","result":"success","compose_hash":"{compose}"}}"#
+        )
+    }
+
+    /// A v4 quote stating `rtmr3`.
+    fn quote(rtmr3: &[u8; 48]) -> String {
+        let mut q = vec![0u8; 48 + 584];
+        q[0] = 4;
+        q[48 + 472..48 + 520].copy_from_slice(rtmr3);
+        B64.encode(q)
+    }
+
+    fn with_bytes(log_b64: &str, extra: &[u8]) -> String {
+        let mut log = B64.decode(log_b64).unwrap();
+        log.extend_from_slice(extra);
+        B64.encode(log)
+    }
+
+    /// One AAEL event in RTMR3, as raw bytes, with `digest` as its SHA-384.
+    fn raw_event(text: &str, tag: u32, digest: Option<&[u8]>) -> Vec<u8> {
+        use sha2::{Digest, Sha384};
+        let mut data = tag.to_le_bytes().to_vec();
+        data.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        data.extend_from_slice(text.as_bytes());
+        let own = Sha384::digest(&data);
+        let mut b = RTMR3_MR_INDEX.to_le_bytes().to_vec();
+        b.extend_from_slice(&EV_EVENT_TAG.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&TPM_ALG_SHA384.to_le_bytes());
+        b.extend_from_slice(digest.unwrap_or(&own));
+        b.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        b.extend_from_slice(&data);
+        b
+    }
+
+    #[test]
+    fn a_log_as_the_agent_writes_it_replays_and_reads() {
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("c1"), start("c2")]);
+        assert!(rtmr3_replays(&log, &quote(&rtmr3)).is_ok());
+        assert_eq!(
+            latest_successful_start(&log, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "c2"
+        );
+        // The agent's end marker changes nothing.
+        let ended = with_bytes(&log, &[0xff; 8]);
+        assert!(rtmr3_replays(&ended, &quote(&rtmr3)).is_ok());
+    }
+
+    #[test]
+    fn nothing_after_the_end_marker_is_read() {
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("real")]);
+        let mut tail = vec![0xff; 8];
+        tail.extend(raw_event(&start("forged"), AAEL_TAGGED_EVENT_ID, None));
+        let forged = with_bytes(&log, &tail);
+        assert_eq!(
+            latest_successful_start(&forged, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "real"
+        );
+        assert!(rtmr3_replays(&forged, &quote(&rtmr3)).is_ok());
+    }
+
+    #[test]
+    fn an_event_under_another_tag_or_with_another_digest_is_not_read() {
+        let (log, _) = aa_event_log_for_tests(&[start("real")]);
+        let other_tag = with_bytes(&log, &raw_event(&start("tag"), 0x0, None));
+        assert_eq!(
+            latest_successful_start(&other_tag, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "real"
+        );
+        let wrong = with_bytes(
+            &log,
+            &raw_event(&start("digest"), AAEL_TAGGED_EVENT_ID, Some(&[7; 48])),
+        );
+        assert_eq!(
+            latest_successful_start(&wrong, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "real"
+        );
+    }
+
+    #[test]
+    fn an_event_the_quote_was_not_extended_with_fails_the_replay() {
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("real")]);
+        // Inserted before any end marker, well-formed, with its own digest: read, but not
+        // what RTMR3 holds.
+        let inserted = with_bytes(
+            &log,
+            &raw_event(&start("forged"), AAEL_TAGGED_EVENT_ID, None),
+        );
+        assert!(rtmr3_replays(&inserted, &quote(&rtmr3)).is_err());
+        // And one hidden: a log missing an event RTMR3 was extended with.
+        let (short, _) = aa_event_log_for_tests(&[]);
+        assert!(rtmr3_replays(&short, &quote(&rtmr3)).is_err());
+        // A v5 quote is read at its own offset.
+        let mut q5 = vec![0u8; 54 + 584];
+        q5[0] = 5;
+        q5[54 + 472..54 + 520].copy_from_slice(&rtmr3);
+        assert!(rtmr3_replays(&log, &B64.encode(q5)).is_ok());
     }
 }

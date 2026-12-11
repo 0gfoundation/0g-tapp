@@ -3321,23 +3321,11 @@ mod tests {
     /// An event log holding `events` as get_secret_resource events, in the TCG form the
     /// readers parse.
     fn secret_event_log(events: &[serde_json::Value]) -> String {
-        use base64::Engine;
-        let mut bytes = vec![0; 28];
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        for event in events {
-            let text = format!("tapp.0g.com get_secret_resource {event}");
-            let mut data = vec![0; 4];
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-            bytes.extend_from_slice(&4u32.to_le_bytes());
-            bytes.extend_from_slice(&6u32.to_le_bytes());
-            bytes.extend_from_slice(&1u32.to_le_bytes());
-            bytes.extend_from_slice(&0xcu16.to_le_bytes());
-            bytes.extend_from_slice(&[0; 48]);
-            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&data);
-        }
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        let texts: Vec<String> = events
+            .iter()
+            .map(|e| format!("tapp.0g.com get_secret_resource {e}"))
+            .collect();
+        tapp_common::verify::aa_event_log_for_tests(&texts).0
     }
 
     #[test]

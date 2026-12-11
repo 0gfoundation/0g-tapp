@@ -222,15 +222,17 @@ impl Upstream {
 /// first hop that reads HTTP — anything in front of it would have to terminate TLS, and with it
 /// the binding — so every such header that arrives was written by the client.
 fn set_forwarded(h: &mut HeaderMap, original_host: Option<&str>, remote: Option<SocketAddr>) {
-    for n in [
-        "forwarded",
-        "x-forwarded-for",
-        "x-forwarded-host",
-        "x-forwarded-proto",
-        "x-forwarded-port",
-        "x-forwarded-prefix",
-        "x-real-ip",
-    ] {
+    // Every X-Forwarded-*, not only the common ones: X-Forwarded-Client-Cert, -User, -Email,
+    // -Ssl and the like are read as identity or scheme by apps used to a proxy that sets them.
+    let claimed: Vec<HeaderName> = h
+        .keys()
+        .filter(|n| {
+            let n = n.as_str();
+            n == "forwarded" || n == "x-real-ip" || n.starts_with("x-forwarded-")
+        })
+        .cloned()
+        .collect();
+    for n in claimed {
         h.remove(n);
     }
     if let Some(host) = original_host.and_then(|v| HeaderValue::from_str(v).ok()) {
@@ -416,6 +418,9 @@ mod tests {
             ("x-forwarded-proto", "http"),
             ("x-forwarded-host", "evil"),
             ("x-forwarded-port", "1"),
+            ("x-forwarded-client-cert", "Hash=evil;Subject=\"CN=admin\""),
+            ("x-forwarded-user", "admin"),
+            ("x-forwarded-ssl", "on"),
         ]);
         set_forwarded(
             &mut h,
@@ -434,6 +439,13 @@ mod tests {
         assert!(all("forwarded").is_empty());
         assert!(all("x-real-ip").is_empty());
         assert!(all("x-forwarded-port").is_empty());
+        for claimed in [
+            "x-forwarded-client-cert",
+            "x-forwarded-user",
+            "x-forwarded-ssl",
+        ] {
+            assert!(all(claimed).is_empty(), "{claimed} is the client's claim");
+        }
     }
 
     #[test]

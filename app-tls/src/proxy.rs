@@ -16,6 +16,7 @@ use tapp_common::bound_tls::{self, EVIDENCE_PATH, NONCE_PARAM};
 use tokio::sync::Semaphore;
 use tracing::warn;
 
+use crate::clients::{Client, PerClient};
 use crate::tapp::Tapp;
 use crate::upstream::{plain, Upstream};
 use crate::{full, Body};
@@ -29,10 +30,14 @@ pub struct EvidenceLimits {
     pub in_flight: usize,
     /// How long a request waits for one of those turns before 503.
     pub wait: Duration,
-    /// Evidence requests one connection may have in progress at once, so that one client
-    /// cannot take every turn. One more gets 503 at once, without waiting: it would only be
-    /// waiting on itself.
+    /// Evidence requests one connection may have in progress at once. One more gets 503 at
+    /// once, without waiting: it would only be waiting on itself.
     pub per_connection: usize,
+    /// Evidence requests one client (an IP address) may have in progress or waiting at once,
+    /// across its connections, so that one client cannot queue up every turn by opening many
+    /// connections. One more gets 503 at once. Generous, like every share: behind a NAT, a load
+    /// balancer that hides addresses or docker's proxy, many clients are one address.
+    pub per_client: usize,
 }
 
 impl Default for EvidenceLimits {
@@ -41,6 +46,7 @@ impl Default for EvidenceLimits {
             in_flight: 16,
             wait: Duration::from_secs(5),
             per_connection: 2,
+            per_client: 64,
         }
     }
 }
@@ -52,6 +58,7 @@ pub struct Proxy {
     upstream: Upstream,
     evidence: EvidenceLimits,
     evidence_slots: Semaphore,
+    evidence_shares: Arc<PerClient>,
 }
 
 /// What a request's handler knows about the connection it came over, and what requests on
@@ -68,6 +75,7 @@ impl Proxy {
             tapp,
             upstream,
             evidence_slots: Semaphore::new(EvidenceLimits::default().in_flight),
+            evidence_shares: PerClient::new(EvidenceLimits::default().per_client),
             evidence: EvidenceLimits::default(),
         }
     }
@@ -75,6 +83,7 @@ impl Proxy {
     pub fn with_evidence_limits(self, limits: EvidenceLimits) -> Self {
         Self {
             evidence_slots: Semaphore::new(limits.in_flight),
+            evidence_shares: PerClient::new(limits.per_client),
             evidence: limits,
             ..self
         }
@@ -120,6 +129,9 @@ impl Proxy {
         // This connection's share first, so that it cannot hold others' turns while it waits.
         let Ok(_ours) = conn.evidence.try_acquire() else {
             return busy("this connection already has evidence requests in progress");
+        };
+        let Some(_share) = self.evidence_shares.take(Client::of(conn.info.remote_addr)) else {
+            return busy("this client already has its share of evidence requests in progress");
         };
         let Ok(Ok(_turn)) =
             tokio::time::timeout(self.evidence.wait, self.evidence_slots.acquire()).await

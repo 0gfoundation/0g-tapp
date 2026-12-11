@@ -93,6 +93,10 @@ fn migration_mapper(app_id: &str) -> String {
 /// reboot leaves nothing mounted there.
 const MIGRATE_DIR: &str = "/run/tapp/migrate";
 
+/// Held for the whole of a move (see [`migrate`]).
+static MOVING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Free space a migration needs beyond what the old volume holds: the new filesystem's own
 /// journal (up to 1 GiB on a large disk) and LUKS header, with room to spare.
 const MIGRATION_HEADROOM: u64 = 1536 << 20;
@@ -230,6 +234,26 @@ async fn quiet_success(program: &str, args: &[&str]) -> bool {
         .await
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Whether `dev` holds a filesystem, by blkid's exit code: 0 yes, 2 nothing found. Anything
+/// else — another code, or blkid not running at all — is an error, never a "no".
+async fn has_filesystem(dev: &str) -> TappResult<bool> {
+    let status = Command::new(resolve("blkid"))
+        .arg(dev)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map_err(|e| err(format!("cannot run blkid on {dev}: {e}")))?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(2) => Ok(false),
+        other => Err(err(format!(
+            "blkid on {dev} failed ({other:?}): not formatting it"
+        ))
+        .into()),
+    }
 }
 
 /// Nominal (sparse) size of a new volume: the whole data disk. All apps on
@@ -637,10 +661,19 @@ pub async fn ensure_encrypted(app_id: &str, keys: &super::VolumeKeys) -> TappRes
                     Ok(())
                 }
                 Err(e) => {
-                    tracing::warn!(app_id, error = %e, "could not move the volume to a version-2 key; staying on version 1 this start");
                     if let Err(e) = discard_migration(app_id).await {
                         tracing::warn!(app_id, error = %e, "cannot clear the failed move");
                     }
+                    // A version-2 volume in place means the move got as far as its last step:
+                    // the app must not write to version 1 now, which the next start would
+                    // retire as the volume it was moved from.
+                    if is_luks(&v2.img).await? {
+                        tracing::warn!(app_id, error = %e, "the move reported an error after the version-2 volume was in place; using it");
+                        ensure_luks(app_id, &v2.img, &v2.mapper, &key2).await?;
+                        retire_v1(app_id, &v1).await;
+                        return Ok(());
+                    }
+                    tracing::warn!(app_id, error = %e, "could not move the volume to a version-2 key; staying on version 1 this start");
                     ensure_luks(app_id, &v1.img, &v1.mapper, &key1).await
                 }
             }
@@ -698,6 +731,9 @@ async fn migrate(
     let source = open_existing(&v1.img, &v1.mapper, key1).await?;
     run("mount", &["-o", "ro", &source, &from_str], None).await?;
 
+    // One move at a time on this node: each checks the free space for its own copy, and two
+    // copies at once could fill the data disk under every other app's volume.
+    let _one_move = MOVING.lock().await;
     let (used, _) = fs_usage(&from)?;
     let (_, free) = fs_usage(Path::new(DATA_DISK))?;
     let need = used + used / 10 + MIGRATION_HEADROOM;
@@ -764,13 +800,14 @@ async fn migrate(
     close_mapper(&mig).await?;
     detach_all(&tmp).await?;
 
-    // The one step that makes it version 2, after the copy is on disk.
+    // The one step that makes it version 2, after the copy is on disk. From here on the move
+    // has happened, whatever follows: nothing after it may be reported as a failed move.
     tokio::fs::rename(&tmp, &v2.img)
         .await
         .map_err(|e| err(format!("failed to rename {tmp_str} into place: {e}")))?;
-    std::fs::File::open(VOLUME_DIR)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| err(format!("failed to sync {VOLUME_DIR}: {e}")))?;
+    if let Err(e) = std::fs::File::open(VOLUME_DIR).and_then(|d| d.sync_all()) {
+        tracing::warn!(app_id, error = %e, "the move is done, but {VOLUME_DIR} could not be synced");
+    }
     Ok(())
 }
 
@@ -881,9 +918,10 @@ async fn ensure_luks(app_id: &str, img: &Path, mapper: &str, key: &[u8]) -> Tapp
     }
     let mapper_str = mapper_dev.to_string_lossy().to_string();
 
-    // blkid exits non-zero when it finds no signature — i.e. a freshly formatted
-    // (or mkfs-interrupted) volume that still needs a filesystem.
-    if !quiet_success("blkid", &[&mapper_str]).await {
+    // blkid exits 2 when it finds no signature — a freshly formatted (or mkfs-interrupted)
+    // volume that still needs a filesystem. Any other failure is an error: mkfs over a volume
+    // that has one would destroy it, and mke2fs asks no question without a terminal.
+    if !has_filesystem(&mapper_str).await? {
         run("mkfs.ext4", &["-q", &mapper_str], None).await?;
         info!(app_id, "created ext4 filesystem on volume");
     }

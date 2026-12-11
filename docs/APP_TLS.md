@@ -212,11 +212,14 @@ How it differs from the sidecar recipe above:
     been relayed; one more waits up to 10 s for a turn, then gets 503 with `Retry-After`.
     app-tls keeps up to 256 idle connections to the app;
   - one client may hold at most 512 of the connections and 512 of the forwarded requests;
-    one more is closed, or answered 503 at once. A client is the IP address app-tls sees (an
+    one more is closed, or answered 503 at once. Before that, while connections are still
+    shaking hands: at most 1024 handshakes in progress, 64 of them from one client (also on
+    tapp-server's attested port, 50052). A client is the IP address app-tls sees (an
     IPv6 one by its /64). Clients behind one NAT share these. So does everyone, when all
     connections arrive from one address: through a load balancer that does not keep the
     client's address, or through docker's proxy for a port published on 127.0.0.1;
-  - 16 evidence requests at a time (each is a quote), at most 2 per connection; one more
+  - 16 evidence requests at a time (each is a quote), at most 2 per connection and 64 per
+    client (in progress or waiting); one more
     waits up to 5 s for a turn, then gets 503 with `Retry-After` (`BoundHttp` retries);
   - the app gets 10 s to accept a connection and 5 minutes to start answering, counting the
     upload of the request (502 and 504 otherwise); its answer may then stream as long as it

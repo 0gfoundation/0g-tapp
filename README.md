@@ -1093,7 +1093,8 @@ fails whichever way it came. tapp-cli ≥ 0.11.2 relays through the scans below 
 
 Direct mode against an `https://` server fetches the evidence over a TLS 1.3 connection and
 reports whether it names that connection (`connection : ✓`; `✗` fails the run, a node before
-0.12.0 shows `-`). See [Connection-bound evidence](#connection-bound-evidence).
+0.12.0 shows `-`, and so does an app's evidence from a node whose own evidence cannot vouch for
+it — a dev image, or reference values not fetched — with a warning). See [Connection-bound evidence](#connection-bound-evidence).
 
 `docs/verify_app.py` does all of the above the same way (give it the AS, pin and relay as
 `AS_ENDPOINT`, `AS_PUBKEY`, `RELAY`), except the owner check (it does not read
