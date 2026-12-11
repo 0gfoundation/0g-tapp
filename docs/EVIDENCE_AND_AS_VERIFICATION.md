@@ -317,15 +317,16 @@ which closes a forgery that a plain walk to the end of the buffer lets through:
   AS's parser stops at a header whose register index and type are all ones (or all zeros).
   Bytes after it are never read by the AS — someone on the path can append a `start_app`
   there.
-- **Take a tapp event only as the agent writes it:** type `EV_EVENT_TAG`, tag id `AAEL`
-  (`0x4141454c`), and a SHA-384 digest equal to SHA-384 of the whole tagged event data
-  (tag ‖ size ‖ text). An event retagged away from `AAEL` is one the AS no longer checks as a
-  tapp event.
-- **Replay RTMR3.** The SHA-384 digest of every event in RTMR3 — logged under register index 4,
-  or tagged `AAEL` (the agent always extends RTMR3, but logs an event it writes while recovering
-  from a crash under index 1) — extended in order (`rtmr = sha384(rtmr ‖ digest)` from 48 zero
-  bytes), must give the quote's RTMR3: `body[472:520]` behind the version's header. Then
-  everything read was measured, whatever any other parser makes of the bytes.
+- **Every RTMR3 event in the agent's form:** each event logged under register index 4 (RTMR3)
+  must be `EV_EVENT_TAG`, tag id `AAEL` (`0x4141454c`), size field equal to the text's length,
+  and a SHA-384 digest equal to SHA-384 of the whole tagged event data (tag ‖ size ‖ text) —
+  or the log is rejected, not just the event. Skipping such an event instead would let anyone
+  change one byte of a measured `start_app` or `stop_app` so it is skipped, while its digest,
+  left alone, still replays.
+- **Replay RTMR3.** Those events' digests, extended in order (`rtmr = sha384(rtmr ‖ digest)`
+  from 48 zero bytes), must give the quote's RTMR3: `body[472:520]` behind the version's header.
+  Then everything read was measured and nothing measured was left out, whatever any other parser
+  makes of the bytes.
 
 ```python
 def runtime_events(log_b64, quote_b64):
@@ -341,12 +342,14 @@ def runtime_events(log_b64, quote_b64):
             if alg == 0xc: d384 = log[o+2:o+2+n]
             o += 2 + n
         dl, = struct.unpack_from('<I', log, o); o += 4; data = log[o:o+dl]; o += dl
-        aael = et == 0x6 and len(data) >= 8 and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
-        if et == 0x3 or not (pcr == 4 or aael): continue                     # RTMR3 only; EV_NO_ACTION is not extended
-        rtmr = hashlib.sha384(rtmr + d384).digest()
-        if (aael and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
+        if pcr != 4 or et == 0x3: continue                                   # RTMR3 only; EV_NO_ACTION is not extended
+        if not (d384 and et == 0x6 and len(data) >= 8
+                and struct.unpack_from('<I', data, 0)[0] == 0x4141454c          # AAEL
+                and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
                 and hashlib.sha384(data).digest() == d384):
-            texts.append(data[8:].decode('utf-8', 'replace'))                # "<domain> <operation/key> <value>"
+            return texts, False                                              # reject the log, not the event
+        rtmr = hashlib.sha384(rtmr + d384).digest()
+        texts.append(data[8:].decode('utf-8', 'replace'))                    # "<domain> <operation/key> <value>"
     q = base64.b64decode(quote_b64); hdr = {4: 48, 5: 54}[struct.unpack_from('<H', q, 0)[0]]
     return texts, q[hdr+472:hdr+520] == rtmr                                # use texts only if True
 ```
@@ -429,7 +432,7 @@ tapp.0g.com <operation> {"app_id","operation","result","error",
 - Legacy snapshots may instead carry `address` and `public_key`, matching
   `runtime_data.kms_keys`, and may preserve the caller's original material spelling.
   Legacy TLS events have no `address`; current TLS identities reference a commitment.
-- Register index: the attestation agent logs its events under index 4 (RTMR3), except one it writes while recovering from a crash, which it logs under index 1 — it extends RTMR3 either way. Count every `AAEL` event in RTMR3 when replaying.
+- Register index: the attestation agent logs its events under index 4 (RTMR3). One it writes while recovering from a crash it logs under index 1, though it extends RTMR3: such a log does not replay, at the AS or here.
 
 ### Reading key-access events with EMPTY hashes (the restart window)
 
@@ -684,4 +687,4 @@ Input `app_id = 0g-agentic-id-attestor`, fully automatic (script in the appendix
    - `runtime_data.tls_public_key` (if present) == sha256 of the certificate public key obtained in the handshake;
    - `runtime_data.kms_keys` (if present), only from evidence that verified in full, including a replaying event log, a passing platform and a published production image (not a dev one): each address is its public key's; every node that lists a material lists the same address for it, and no node lists two; each listed key is named by a `get_secret_resource` event of this app, one of which has `kms_attested: true` and a `kms_url` of the cluster you trust;
    - compose/volumes/image hash == on-chain (per the §① encoding); MRTD/boot chain == AS reference values (cmdline is OR).
-5. Replay RTMR3 from the log against the quote and read events only as above (end marker, `AAEL`, digest of the event's own bytes); then, in RTMR3, recognize cryptpilot (old images) + take what the app runs now — the state of its last successful `start_app` or `start_service` (each states every service's image; a successful `stop_app` after it means nothing runs) — for the compose/image/volumes reconciliation + reconcile the `claim_config` owner (claims naming different owners, or a `claim_resumed` with no `claim_config` before it, fail it).
+5. Replay RTMR3 from the log against the quote, every RTMR3 event in the agent's form (end marker, index 4, `AAEL`, digest of the event's own bytes); then, in RTMR3, recognize cryptpilot (old images) + take what the app runs now — the state of its last successful `start_app` or `start_service` (each states every service's image; a successful `stop_app` after it means nothing runs) — for the compose/image/volumes reconciliation + reconcile the `claim_config` owner (claims naming different owners, or a `claim_resumed` with no `claim_config` before it, fail it).

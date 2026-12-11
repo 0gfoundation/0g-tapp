@@ -57,7 +57,7 @@ pub fn lint_compose(compose_content: &str) -> Vec<String> {
 }
 
 /// Writable bind mounts that reach tapp-server's own state: the claimed owner, the
-/// claimed config and the scratch key all live in `state_dir` (tmpfs, `/run/tapp`), and
+/// claimed config and the apps started this boot all live in `state_dir` (tmpfs, `/run/tapp`), and
 /// are read back on a process restart without being measured again. A container that
 /// can write there can swap the owner or the trust anchor in force. Not a warning like
 /// the rest of this module: these are refused.

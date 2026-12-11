@@ -2773,6 +2773,12 @@ async fn get_app_info(server: &str, app_id: String) -> Result<(), Box<dyn std::e
 ///
 /// Nothing printed at all means the event log has no config event, which is a third state
 /// again: a pre-0.4 image, or a node that was never claimed.
+/// The trust-anchor findings printed as warnings: a restart that could not carry the claimed
+/// config over, or could not read it.
+fn anchors_warn(anchors: Option<&tapp_common::verify::TrustAnchors>) -> bool {
+    anchors.is_some_and(|a| a.config_unreadable || a.not_carried_over)
+}
+
 fn print_trust_anchors(
     anchors: Option<&tapp_common::verify::TrustAnchors>,
     indent: &str,
@@ -3332,6 +3338,7 @@ async fn verify_app_cmd(
             || !conflicts.is_empty()
             || !identity_conflicts.is_empty();
         let warned = printed.identity_warned
+            || printed.warned
             || !as_trusted
             || printed.kms_unchecked
             || boot_chain_warns(&n.boot_chain)
@@ -3388,13 +3395,22 @@ async fn verify_app_cmd(
             }
         }
         print_boot_chain(&d.boot_chain, &d.boot_measurements, false, "  ", 12);
-        if let Some(owner) = &d.claimed_owner {
+        if let Some(why) = &d.owner_conflict {
+            println!("  owner       : ✗ {why}");
+        } else if let Some(owner) = &d.claimed_owner {
             println!(
                 "  owner       : {}  (from claim_config event; no chain comparison in direct mode)",
                 owner
             );
         }
         print_trust_anchors(d.trust_anchors.as_ref(), "  ", 12);
+        if d.app_resumed_differently {
+            println!(
+                "  resumed     : ✗ a restarted tapp-server took over state for this app that is \
+                 not what this boot last measured for it — its state file was written by \
+                 something else"
+            );
+        }
         if !d.compose_hash.is_empty() {
             println!("  compose     : {}", d.compose_hash);
         }
@@ -3450,18 +3466,27 @@ async fn verify_app_cmd(
                     | tapp_common::verify::ConnectionBinding::NodeUnattested
             )
             || !conflicts.is_empty()
+            || d.owner_conflict.is_some()
+            || d.app_resumed_differently
+            || d.trust_anchors
+                .as_ref()
+                .is_some_and(|a| a.resumed_differently)
             || kms_unrecorded
             || kms_freshness_failed
             || matches!(d.boot_chain, refvalues::BootChain::Unknown { .. })
             || matches!(platform, tapp_common::verify::Platform::Fail(_));
-        // A node that names this connection but whose boot chain could not be checked leaves
-        // the app's binding unknown, not contradicted.
+        // Unknown, not contradicted, so a warning: a node that names this connection but whose
+        // boot chain could not be checked; and evidence naming no connection over TLS — a
+        // server before 0.12.0, or a newer one's evidence fetched on its plain port and passed
+        // on by whatever answered here, which nothing can tell apart.
         let warned = identity_warned
             || !as_trusted
             || kms_unchecked
+            || anchors_warn(d.trust_anchors.as_ref())
             || matches!(
                 d.connection,
                 tapp_common::verify::ConnectionBinding::NodeUnchecked
+                    | tapp_common::verify::ConnectionBinding::Absent
             )
             || boot_chain_warns(&d.boot_chain)
             || matches!(platform, tapp_common::verify::Platform::Warn(_));
@@ -3495,11 +3520,13 @@ async fn verify_app_cmd(
     let mut all_ok = true;
     let mut kms_unchecked = false;
     let mut identity_warned = false;
+    let mut node_warned = false;
     for n in &verdict.nodes {
         let printed = print_node_verdict(n, show_policy, mainnet);
         all_ok &= printed.ok;
         kms_unchecked |= printed.kms_unchecked;
         identity_warned |= printed.identity_warned;
+        node_warned |= printed.warned;
     }
     // One key per app and material is the KMS's whole promise, so a material with two keys
     // fails the app, whichever node holds the odd one.
@@ -3567,6 +3594,7 @@ async fn verify_app_cmd(
             .iter()
             .any(|p| matches!(p, tapp_common::verify::Platform::Fail(_)));
     let warned = identity_warned
+        || node_warned
         || !as_trusted
         || kms_unchecked
         || chains.iter().any(|c| boot_chain_warns(c))
@@ -3582,6 +3610,9 @@ struct NodePrinted {
     ok: bool,
     kms_unchecked: bool,
     identity_warned: bool,
+    /// Something printed as a warning that the rest does not count: no claim event to check
+    /// the owner against, or trust anchors a restart could not carry over.
+    warned: bool,
 }
 
 /// One node of a chain-mode verdict, as `verify-app` prints it.
@@ -3596,6 +3627,7 @@ fn print_node_verdict(
         ok: reconciled,
         kms_unchecked: false,
         identity_warned: false,
+        warned: false,
     };
     println!("\n  node {}", n.signer);
     println!("    teeUrl     : {}", n.tee_url);
@@ -3670,9 +3702,13 @@ fn print_node_verdict(
     } else if let Some(Ok(claimed)) = &n.owner_claim {
         println!("    owner      : ✓ {}", claimed);
     } else {
-        println!("    owner      : ? no claim_config event in eventlog");
+        println!(
+            "    owner      : ⚠️  no claim_config event in eventlog: the owner is not checked"
+        );
+        out.warned = true;
     }
     print_trust_anchors(n.trust_anchors.as_ref(), "    ", 11);
+    out.warned |= anchors_warn(n.trust_anchors.as_ref());
     if n.trust_anchors
         .as_ref()
         .is_some_and(|a| a.resumed_differently)

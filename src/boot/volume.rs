@@ -105,10 +105,9 @@ const MIGRATION_HEADROOM: u64 = 1536 << 20;
 /// holder can read them, which is exactly what `data: plain` consents to.
 const PLAIN_DIR: &str = "/var/lib/tapp/disk/tapp/plain";
 
-/// Scratch volumes: LUKS on the data disk keyed by a per-boot key that lives only in
-/// /run (tmpfs). Reboot loses the key; the unopenable volume is wiped and
-/// recreated. Disk-sized, TEE-secret, boot-scoped.
-const SCRATCH_KEY_PATH: &str = "/run/tapp/scratch.key";
+// Scratch volumes: LUKS on the data disk keyed from the tapp-server process's root (never
+// stored). The open mapping outlives a restart of the process; after a reboot the volume no
+// longer opens and is wiped and recreated. Disk-sized, TEE-secret, boot-scoped.
 
 fn scratch_image_path(app_id: &str) -> PathBuf {
     PathBuf::from(VOLUME_DIR).join(format!("{app_id}.scratch.img"))
@@ -259,25 +258,21 @@ async fn is_mountpoint(dir: &str) -> TappResult<bool> {
 }
 
 /// Whether `dev` holds a filesystem. mkfs follows a "no", so a "no" has to be known, never a
-/// failure taken for one: the ext4 superblock's magic is read from the device itself (a read
-/// error is an error), and failing that, blkid's low-level probe, which uncached says 0 for a
-/// signature, 2 for none, and 8 for two that conflict. Anything but 2 keeps mkfs away.
+/// failure taken for one. The device's first blocks are read here first, so that a read error
+/// is an error; then blkid's low-level probe, which validates what it finds (superblock
+/// checksums included) and uncached says 0 for a signature, 2 for none, 8 for two that
+/// conflict. Only 2 lets mkfs run. A fresh volume's decrypted bytes are pseudo-random, so a
+/// two-byte magic alone would sometimes take one for ext4.
 async fn has_filesystem(dev: &str) -> TappResult<bool> {
     let path = dev.to_string();
-    let ext4 = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut f = std::fs::File::open(&path)?;
-        f.seek(SeekFrom::Start(1080))?;
-        let mut magic = [0u8; 2];
-        f.read_exact(&mut magic)?;
-        Ok(magic == [0x53, 0xEF])
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Read;
+        let mut head = [0u8; 4096];
+        std::fs::File::open(&path)?.read_exact(&mut head)
     })
     .await
     .map_err(|e| err(format!("reading {dev}: {e}")))?
     .map_err(|e| err(format!("cannot read {dev}: {e}")))?;
-    if ext4 {
-        return Ok(true);
-    }
     let status = Command::new(resolve("blkid"))
         .args(["-p", dev])
         .stdout(Stdio::null())

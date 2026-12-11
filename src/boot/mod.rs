@@ -1362,50 +1362,35 @@ enable_eventlog = true
                     "Service started successfully"
                 );
 
-                // The image the service now runs, pulled or not: `up` recreates a container whose
-                // tag now names another local image, and the event must say which it runs.
-                {
-                    match DockerComposeManager::get_service_image(&app_id, &service_name).await {
-                        Ok(Some(new_image_hash)) => {
-                            // Update AppInfo with new image hash
-                            let mut app_info_lock = self.app_info.lock().await;
-                            if let Some(app_info) = app_info_lock.get_mut(&app_id) {
-                                app_info
-                                    .compose_content
-                                    .image_hash
-                                    .insert(service_name.clone(), new_image_hash.clone());
-                                info!(
-                                    task_id = %task_id,
-                                    app_id = %app_id,
-                                    service_name = %service_name,
-                                    image_hash = %new_image_hash,
-                                    "Updated image hash for service"
-                                );
-                            }
-                            // Update measurement with new image hash
-                            base_measurement
-                                .image_hash
-                                .insert(service_name.clone(), new_image_hash);
-                        }
-                        Ok(None) => {
-                            warn!(
-                                task_id = %task_id,
-                                app_id = %app_id,
-                                service_name = %service_name,
-                                "Could not retrieve image hash for service"
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                task_id = %task_id,
-                                app_id = %app_id,
-                                service_name = %service_name,
-                                error = %e,
-                                "Failed to get image hash for service"
-                            );
-                        }
+                // What the app runs now, every container of it — not this service's entry
+                // patched into the snapshot taken before `up`: `up` also starts the service's
+                // dependencies, a container can be named other than its service, and another
+                // start may have run in between. The event states the app's whole state, so it
+                // states this. Unreadable, it states no images, which no registration matches.
+                let images = match DockerComposeManager::get_container_images(&app_id).await {
+                    Ok(images) => images,
+                    Err(e) => {
+                        warn!(
+                            task_id = %task_id,
+                            app_id = %app_id,
+                            service_name = %service_name,
+                            error = %e,
+                            "Could not read the images the app runs; measuring none"
+                        );
+                        Default::default()
                     }
+                };
+                if let Some(app_info) = self.app_info.lock().await.get_mut(&app_id) {
+                    app_info.compose_content.image_hash = images.clone();
                 }
+                info!(
+                    task_id = %task_id,
+                    app_id = %app_id,
+                    service_name = %service_name,
+                    images = ?images,
+                    "Measured the images the app runs"
+                );
+                base_measurement.image_hash = images;
 
                 // Mark task as completed
                 self.task_manager

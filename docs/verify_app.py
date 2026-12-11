@@ -68,8 +68,8 @@ def runtime_events(log_b64, quote_b64):
     """The `tapp.0g.com ...` texts the quote vouches for, and whether it does.
 
     Read as the AS reads the log: up to its end marker (a header of all ones or all zeros)
-    or the first event that does not fit. Only events the attestation agent wrote are taken:
-    tagged AAEL (it extends RTMR3), with SHA-384 of their own bytes as digest. And
+    or the first event that does not fit. RTMR3's events (logged index 4) must all be in the
+    attestation agent's form: tagged AAEL, with SHA-384 of their own bytes as digest. And
     the log's RTMR3 events must replay to the quote's RTMR3, so that every one was measured;
     otherwise bytes the AS did not read could be read here as events."""
     log = base64.b64decode(log_b64); o = 8 + 20
@@ -93,19 +93,19 @@ def runtime_events(log_b64, quote_b64):
         if o + dl > len(log):
             break
         data = log[o:o + dl]; o += dl
-        # The agent's events (tag AAEL) always extend RTMR3, even those it logs under index 1
-        # (when recovering from a crash).
-        aael = et == 0x6 and len(data) >= 8 and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
-        if et == 0x3 or not (pcr == 4 or aael):
+        if pcr != 4 or et == 0x3:      # RTMR3 by logged index, as the AS replays it
             continue
-        if sha384 is None:
+        # Every RTMR3 event must be in the agent's form, so that none can be changed to be
+        # skipped below while its digest still replays.
+        if not (sha384 is not None and et == 0x6 and len(data) >= 8
+                and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
+                and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
+                and hashlib.sha384(data).digest() == sha384):
             return texts, False
         rtmr = hashlib.sha384(rtmr + sha384).digest()
-        if (aael and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
-                and hashlib.sha384(data).digest() == sha384):
-            t = data[8:].decode('utf-8', 'replace')
-            if t.startswith("tapp.0g.com "):
-                texts.append(t)
+        t = data[8:].decode('utf-8', 'replace')
+        if t.startswith("tapp.0g.com "):
+            texts.append(t)
     q = base64.b64decode(quote_b64)
     hdr = {4: 48, 5: 54}.get(struct.unpack_from('<H', q, 0)[0]) if len(q) >= 2 else None
     return texts, hdr is not None and q[hdr + 472:hdr + 520] == rtmr

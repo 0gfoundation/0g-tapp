@@ -1094,10 +1094,11 @@ fails whichever way it came. tapp-cli ≥ 0.11.2 relays through the scans below 
 `https://tappscan.0g.ai`, testnet `https://tappscan-testnet.34-122-75-6.sslip.io`.
 
 Direct mode against an `https://` server fetches the evidence over a TLS 1.3 connection and
-reports whether it names that connection (`connection : ✓`; `✗` fails the run, a node before
-0.12.0 shows `-`, and so does an app's evidence from a node whose boot chain could not be
-checked against reference values, with a warning; a node that is relayed, or runs a dev or
-unpublished image, fails it). See [Connection-bound evidence](#connection-bound-evidence).
+reports whether it names that connection (`connection : ✓`; `✗` fails the run). A node before
+0.12.0 shows `-` with a warning — evidence that names no connection cannot be told apart from a
+newer node's fetched on its plain port and passed on — and so does an app's evidence from a node
+whose boot chain could not be checked against reference values; a node that is relayed, or runs
+a dev or unpublished image, fails it. See [Connection-bound evidence](#connection-bound-evidence).
 
 `docs/verify_app.py` does all of the above the same way (give it the AS, pin and relay as
 `AS_ENDPOINT`, `AS_PUBKEY`, `RELAY`), except the owner check (it does not read

@@ -474,7 +474,25 @@ fn read_report_data(evidence: &serde_json::Value, quote_b64: &str, nonce: &[u8],
         }
     };
 
+    // A quote whose report_data binds runtime_data the evidence does not carry, or carries
+    // in a form that does not hash to it, is not an older server's: something removed or
+    // changed it on the way. Nothing in it is read, and it is not taken as made for this
+    // request — an older server's quote is, at most, unproven.
+    let unbound = |mut a: Attested, why: String| {
+        a.note = why;
+        if !nonce.is_empty() {
+            a.fresh = Some(false);
+        }
+        a
+    };
     let Some(runtime_data) = evidence.get(crate::report_data::EVIDENCE_FIELD) else {
+        // Before runtime_data, report_data was the signer, zero-padded.
+        if rd[20..].iter().any(|b| *b != 0) {
+            return unbound(
+                a,
+                "the quote's report_data binds runtime_data the evidence does not carry; ".into(),
+            );
+        }
         a.signer = format!("0x{}", hex::encode(&rd[..20]));
         if !nonce.is_empty() {
             a.note = "server predates the challenge field, freshness unproven; ".to_string();
@@ -483,27 +501,25 @@ fn read_report_data(evidence: &serde_json::Value, quote_b64: &str, nonce: &[u8],
     };
     a.structured = true;
     let Some(rdata_b64) = runtime_data.as_str() else {
-        a.note = "runtime_data is present but is not a base64 string; ".into();
-        return a;
+        return unbound(
+            a,
+            "runtime_data is present but is not a base64 string; ".into(),
+        );
     };
 
     let bytes = match B64.decode(rdata_b64) {
         Ok(b) => b,
-        Err(e) => {
-            a.note = format!("runtime_data b64: {}; ", e);
-            return a;
-        }
+        Err(e) => return unbound(a, format!("runtime_data b64: {}; ", e)),
     };
     if crate::report_data::report_data_of(&bytes) != rd {
-        a.note = "runtime_data does not hash to the quote's report_data; ".to_string();
-        return a;
+        return unbound(
+            a,
+            "runtime_data does not hash to the quote's report_data; ".to_string(),
+        );
     }
     let parsed: LegacyRuntimeIdentity = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
-        Err(e) => {
-            a.note = format!("runtime_data parse: {}; ", e);
-            return a;
-        }
+        Err(e) => return unbound(a, format!("runtime_data parse: {}; ", e)),
     };
 
     a.signer = parsed.signer;
@@ -592,21 +608,30 @@ const AAEL_TAGGED_EVENT_ID: u32 = 0x4141454c;
 /// agent's PCR 17).
 const RTMR3_MR_INDEX: u32 = 4;
 
-impl TcgEvent<'_> {
-    /// An event the attestation agent wrote: tagged AAEL, whatever register index the log
-    /// gives it. The agent always extends RTMR3 (PCR 17), but logs the index only on its normal
-    /// path: an event it writes when recovering from a crash is logged under index 1.
-    fn is_aael(&self) -> bool {
-        self.event_type == EV_EVENT_TAG
-            && self.data.len() >= 8
-            && u32::from_le_bytes([self.data[0], self.data[1], self.data[2], self.data[3]])
-                == AAEL_TAGGED_EVENT_ID
+impl<'a> TcgEvent<'a> {
+    /// Whether this event was extended into RTMR3, as the AS replays it: logged under RTMR3's
+    /// index (EV_NO_ACTION is never extended).
+    fn in_rtmr3(&self) -> bool {
+        self.mr == RTMR3_MR_INDEX && self.event_type != EV_NO_ACTION
     }
 
-    /// Whether this event was extended into RTMR3: logged under its index, or written by the
-    /// attestation agent.
-    fn in_rtmr3(&self) -> bool {
-        self.event_type != EV_NO_ACTION && (self.mr == RTMR3_MR_INDEX || self.is_aael())
+    /// The text of an event exactly as the attestation agent writes one — `EV_EVENT_TAG`,
+    /// tagged AAEL, its size field the text's length, and a SHA-384 digest of its own bytes —
+    /// or `None`.
+    fn agent_text(&self) -> Option<&'a str> {
+        use sha2::{Digest, Sha384};
+        if self.event_type != EV_EVENT_TAG || self.data.len() < 8 {
+            return None;
+        }
+        let tag = u32::from_le_bytes([self.data[0], self.data[1], self.data[2], self.data[3]]);
+        let size = u32::from_le_bytes([self.data[4], self.data[5], self.data[6], self.data[7]]);
+        if tag != AAEL_TAGGED_EVENT_ID || size as usize != self.data.len() - 8 {
+            return None;
+        }
+        if self.sha384 != Some(&Sha384::digest(self.data)[..]) {
+            return None;
+        }
+        std::str::from_utf8(&self.data[8..]).ok()
     }
 }
 const TPM_ALG_SHA384: u16 = 0xc;
@@ -667,46 +692,42 @@ fn tcg_events(log: &[u8]) -> Vec<TcgEvent<'_>> {
     out
 }
 
-/// The text of every `tapp.0g.com …` event in the log that the attestation agent wrote (its
-/// tag; it extends RTMR3) and whose SHA-384 digest is that of its own bytes. That RTMR3 was
-/// extended with exactly these digests is [`rtmr3_replays`]'s to say. Anything else that claims
-/// to be a tapp event — after the end of the log, under another tag, or with a digest of
-/// something else — is not read.
+/// The text of every `tapp.0g.com …` event in RTMR3. [`rtmr3_replays`] holds every RTMR3
+/// event to the agent's form (see [`TcgEvent::agent_text`]), so when it passes, none is left
+/// out here: an event changed to be skipped — another tag, a digest of something else — fails
+/// the replay instead of disappearing from what is read.
 fn tapp_texts(log: &[u8]) -> Vec<&str> {
-    use sha2::{Digest, Sha384};
     tcg_events(log)
         .into_iter()
-        .filter_map(|e| {
-            if !e.is_aael() {
-                return None;
-            }
-            let size = u32::from_le_bytes([e.data[4], e.data[5], e.data[6], e.data[7]]) as usize;
-            if size != e.data.len() - 8 {
-                return None;
-            }
-            // The attestation agent extends SHA-384 of the whole tagged event.
-            if e.sha384 != Some(&Sha384::digest(e.data)[..]) {
-                return None;
-            }
-            let text = std::str::from_utf8(&e.data[8..]).ok()?;
-            text.starts_with("tapp.0g.com ").then_some(text)
-        })
+        .filter(TcgEvent::in_rtmr3)
+        .filter_map(|e| e.agent_text())
+        .filter(|text| text.starts_with("tapp.0g.com "))
         .collect()
 }
 
-/// Whether the log's RTMR3 events, replayed, give the RTMR3 the quote states. Every tapp event
-/// this module reads is one of them, so when they do, each was measured — whatever any other
-/// parser, the AS's included, made of the log's bytes. Without it, bytes the AS did not read
-/// (after its end marker, say) could be read here as events.
+/// Whether the log's RTMR3 events, replayed, give the RTMR3 the quote states, each of them in
+/// the agent's form. Every tapp event this module reads is one of them, so when they do, each
+/// was measured and none was left out — whatever any other parser, the AS's included, made of
+/// the log's bytes. Without it, bytes the AS did not read (after its end marker, say) could be
+/// read here as events, or an event changed to be skipped could vanish.
 pub(crate) fn rtmr3_replays(cc_eventlog_b64: &str, quote_b64: &str) -> Result<()> {
     use sha2::{Digest, Sha384};
     let log = B64
         .decode(cc_eventlog_b64)
         .map_err(|e| anyhow!("eventlog b64: {}", e))?;
     let mut rtmr = [0u8; 48];
-    for e in tcg_events(&log) {
-        if !e.in_rtmr3() {
-            continue;
+    for (n, e) in tcg_events(&log)
+        .into_iter()
+        .filter(TcgEvent::in_rtmr3)
+        .enumerate()
+    {
+        // Every one must be what the agent writes, so that none counted here can be skipped by
+        // the readers: changed to be skipped, it fails the replay instead.
+        if e.agent_text().is_none() {
+            return Err(anyhow!(
+                "RTMR3 event {n} in the log is not one the attestation agent wrote, or its data \
+                 does not hash to its digest"
+            ));
         }
         let digest = e
             .sha384
@@ -1330,13 +1351,20 @@ async fn fetch_evidence_on(
     app_id: &str,
     nonce: &[u8],
 ) -> Result<Vec<u8>, FetchError> {
-    let resp = client
-        .get_evidence(tonic::Request::new(GetEvidenceRequest {
-            app_id: app_id.to_owned(),
-            nonce: nonce.to_vec(),
-            tls_exporter: Vec::new(),
-        }))
+    let mut request = tonic::Request::new(GetEvidenceRequest {
+        app_id: app_id.to_owned(),
+        nonce: nonce.to_vec(),
+        tls_exporter: Vec::new(),
+    });
+    request.set_timeout(EVIDENCE_TIMEOUT);
+    let resp = tokio::time::timeout(EVIDENCE_TIMEOUT, client.get_evidence(request))
         .await
+        .map_err(|_| {
+            FetchError::Failed(anyhow!(
+                "no evidence within {}s",
+                EVIDENCE_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|e| FetchError::Failed(anyhow!("{}", e)))?
         .into_inner();
     Ok(resp.evidence)
@@ -1399,18 +1427,37 @@ async fn fetch_evidence_via_scan(
     nonce: &[u8],
 ) -> Result<Vec<u8>> {
     let url = relay_url(scan, app_id, signer, nonce)?;
-    let resp = reqwest::get(url.clone())
+    // The relay is not trusted: bounded in time and in size, like a node answering directly.
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(EVIDENCE_TIMEOUT)
+        .build()
+        .map_err(|e| anyhow!("http client: {e}"))?;
+    let mut resp = client
+        .get(url.clone())
+        .send()
         .await
         .map_err(|e| anyhow!("scan {}: {}", url, e))?;
     let status = resp.status();
+    // Base64 of evidence up to MAX_EVIDENCE_LEN, and a little JSON around it.
+    let limit = MAX_EVIDENCE_LEN / 3 * 4 + 64 * 1024;
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| anyhow!("scan response: {}", e))?
+    {
+        if raw.len() + chunk.len() > limit {
+            return Err(anyhow!("scan response larger than {} bytes", limit));
+        }
+        raw.extend_from_slice(&chunk);
+    }
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        let body = String::from_utf8_lossy(&raw[..raw.len().min(4096)]).into_owned();
         return Err(anyhow!("scan answered {}: {}", status, body.trim()));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| anyhow!("scan response: {}", e))?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| anyhow!("scan response: {}", e))?;
     let evidence = body["evidence"]
         .as_str()
         .ok_or_else(|| anyhow!("scan response has no evidence"))?;
@@ -1511,6 +1558,13 @@ impl ConnectionBinding {
     ) -> Self {
         match (ours, node_key) {
             (None, _) => Self::NotChecked,
+            // Whatever the node's own evidence says, an app's evidence naming a connection
+            // that is not this one was relayed.
+            (Some(c), None)
+                if !attested.exporter.is_empty() && !c.exporter.matches(attested.exporter) =>
+            {
+                Self::Mismatch
+            }
             (Some(_), None) => Self::NodeUnattested,
             (Some(_), Some(node_key)) => match Self::of(
                 AttestedConnection {
@@ -1724,6 +1778,12 @@ pub struct DirectVerdict {
     pub images: Vec<String>,
     /// Owner address from claim_config event (if present). No chain comparison in direct mode.
     pub claimed_owner: Option<String>,
+    /// The claim events contradict each other: they name different owners, or a claim was
+    /// resumed that this boot never made. Why, when they do.
+    pub owner_conflict: Option<String>,
+    /// A restarted tapp-server took over state for the app that this boot did not measure
+    /// (see `eventlog_app_resumed_differently`).
+    pub app_resumed_differently: bool,
     /// Trust anchors in force per the event log — see NodeVerdict.
     pub trust_anchors: Option<TrustAnchors>,
     pub replay_ok: bool,
@@ -1758,6 +1818,18 @@ impl DirectVerdict {
         }
         if !self.quote_ok {
             return Some("the AS did not verify the quote");
+        }
+        if self.owner_conflict.is_some() {
+            return Some(
+                "the node's claim events contradict each other (different owners, or a claim \
+                 resumed that was never made)",
+            );
+        }
+        if self.app_resumed_differently {
+            return Some(
+                "a restarted tapp-server took over state for this app that this boot did not \
+                 measure",
+            );
         }
         if let Some(fails) = evidence_fails(
             &self.identity,
@@ -1978,6 +2050,8 @@ async fn evaluate_direct(
         compose_hash: String::new(),
         images: Vec::new(),
         claimed_owner: None,
+        owner_conflict: None,
+        app_resumed_differently: false,
         trust_anchors: None,
         replay_ok: false,
         boot_chain: crate::refvalues::BootChain::NotChecked,
@@ -2041,7 +2115,12 @@ async fn evaluate_direct(
     // claim_config owner — direct mode: print without chain comparison
     match eventlog_claim_config_owner(cc_b64) {
         Ok(owner) => v.claimed_owner = owner,
-        Err(e) => v.note = format!("{}claim_config: {}", v.note, e),
+        Err(e) => v.owner_conflict = Some(e.to_string()),
+    }
+    if !app_id.is_empty() {
+        if let Ok(differs) = eventlog_app_resumed_differently(cc_b64, app_id) {
+            v.app_resumed_differently = differs;
+        }
     }
 
     if let Ok(anchors) = eventlog_trust_anchors(cc_b64) {
@@ -2692,6 +2771,24 @@ mod tests {
     }
 
     #[test]
+    fn runtime_data_removed_on_the_way_is_not_an_older_server() {
+        // report_data that is a hash of runtime_data, not a padded signer: the evidence had it.
+        let rd = crate::report_data::report_data_of(br#"{"signer":"0x01"}"#);
+        let quote = quote_with(&rd);
+        let a = read_report_data(&serde_json::json!({}), &quote, b"chal", "");
+        assert!(a.signer.is_empty(), "nothing read from it");
+        assert_eq!(a.fresh, Some(false), "not taken as made for this request");
+        // Present but not hashing to it: the same.
+        let a = read_report_data(
+            &serde_json::json!({"runtime_data": B64.encode(br#"{"signer":"0x02"}"#)}),
+            &quote,
+            b"chal",
+            "",
+        );
+        assert_eq!(a.fresh, Some(false));
+    }
+
+    #[test]
     fn sending_a_challenge_to_an_old_server_says_so_instead_of_failing_the_signer() {
         let quote = quote_with(&legacy_report_data(&SIGNER));
         let a = read_report_data(&serde_json::json!({}), &quote, b"chal", "");
@@ -2807,14 +2904,28 @@ mod tests {
             // This isolates the freshness policy after successful AS/replay checks;
             // quote_with is a parsing fixture, not a hardware-signed quote.
             let verdict = DirectVerdict {
-                server: "https://node.example".into(), signer: parsed.signer,
-                tls_public_key: parsed.tls_public_key, identity: parsed.identity,
-                kms_keys: parsed.kms_keys, kms_keys_logged_only: logged.logged_only,
-                kms_keys_unchecked: logged.unchecked, kms_keys_unrecorded: logged.unrecorded,
-                quote_ok: true, fresh: parsed.fresh, ear_status: "affirming".into(),
-                tcb_status: "UpToDate".into(), advisories: 0, boot_executables: None,
-                boot_measurements: vec![], compose_hash: String::new(), images: vec![],
-                claimed_owner: None, trust_anchors: None, replay_ok: true,
+                server: "https://node.example".into(),
+                signer: parsed.signer,
+                tls_public_key: parsed.tls_public_key,
+                identity: parsed.identity,
+                kms_keys: parsed.kms_keys,
+                kms_keys_logged_only: logged.logged_only,
+                kms_keys_unchecked: logged.unchecked,
+                kms_keys_unrecorded: logged.unrecorded,
+                quote_ok: true,
+                fresh: parsed.fresh,
+                ear_status: "affirming".into(),
+                tcb_status: "UpToDate".into(),
+                advisories: 0,
+                boot_executables: None,
+                boot_measurements: vec![],
+                compose_hash: String::new(),
+                images: vec![],
+                claimed_owner: None,
+                owner_conflict: None,
+                app_resumed_differently: false,
+                trust_anchors: None,
+                replay_ok: true,
                 boot_chain: crate::refvalues::BootChain::Matched("gcp/prod.json".into()),
                 td_debug: Some(false),
                 connection: ConnectionBinding::NotChecked,
@@ -3317,6 +3428,8 @@ mod connection_binding_tests {
             compose_hash: String::new(),
             images: vec![],
             claimed_owner: None,
+            owner_conflict: None,
+            app_resumed_differently: false,
             trust_anchors: None,
             replay_ok: true,
             boot_chain: BootChain::Matched("uki/v0.12.0/prod.json".into()),
@@ -3724,6 +3837,11 @@ mod connection_binding_tests {
             "the app's evidence must still name this connection"
         );
         assert_eq!(
+            through(attested(&elsewhere, Some("app")), None),
+            ConnectionBinding::Mismatch,
+            "naming another connection is a relay, whatever the node's own evidence says"
+        );
+        assert_eq!(
             through(attested(&exporter, Some("other")), Some(KEY)),
             ConnectionBinding::OtherApp
         );
@@ -3843,20 +3961,18 @@ mod event_log_tests {
     }
 
     #[test]
-    fn an_event_under_another_tag_or_with_another_digest_is_not_read() {
-        let (log, _) = aa_event_log_for_tests(&[start("real")]);
+    fn an_event_in_rtmr3_not_in_the_agents_form_fails_the_replay() {
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("real")]);
+        let quoted = quote(&rtmr3);
+        // Under another tag, or with a digest of something else: not read, and not passed over
+        // either — the replay fails.
         let other_tag = with_bytes(&log, &raw_event(&start("tag"), 0x0, None));
-        assert_eq!(
-            latest_successful_start(&other_tag, "a")
-                .unwrap()
-                .unwrap()
-                .compose_hash,
-            "real"
-        );
+        assert!(rtmr3_replays(&other_tag, &quoted).is_err());
         let wrong = with_bytes(
             &log,
             &raw_event(&start("digest"), AAEL_TAGGED_EVENT_ID, Some(&[7; 48])),
         );
+        assert!(rtmr3_replays(&wrong, &quoted).is_err());
         assert_eq!(
             latest_successful_start(&wrong, "a")
                 .unwrap()
@@ -3864,33 +3980,51 @@ mod event_log_tests {
                 .compose_hash,
             "real"
         );
+
+        // The attack this closes: one byte of a measured event changed so that the readers
+        // skip it, its digest left alone, so the digests still replay.
+        let (log, rtmr3) = aa_event_log_for_tests(&[start("registered"), start("unregistered")]);
+        let mut bytes = B64.decode(&log).unwrap();
+        let at = bytes
+            .windows(b"unregistered".len())
+            .position(|w| w == b"unregistered")
+            .unwrap();
+        let tag_at = bytes[..at]
+            .windows(4)
+            .rposition(|w| w == AAEL_TAGGED_EVENT_ID.to_le_bytes())
+            .unwrap();
+        bytes[tag_at] ^= 1; // AAEL -> another tag
+        let hidden = B64.encode(bytes);
+        assert_eq!(
+            latest_successful_start(&hidden, "a")
+                .unwrap()
+                .unwrap()
+                .compose_hash,
+            "registered",
+            "the changed event is not read"
+        );
+        assert!(
+            rtmr3_replays(&hidden, &quote(&rtmr3)).is_err(),
+            "and so the log does not replay"
+        );
     }
 
     #[test]
-    fn an_agent_event_logged_under_index_1_counts_in_rtmr3() {
-        use sha2::{Digest, Sha384};
-        // What the agent writes when recovering from a crash: extended into RTMR3, logged
-        // under index 1.
+    fn an_agent_event_logged_under_another_index_is_neither_counted_nor_read() {
+        // What the agent writes when recovering from a crash: logged under index 1. The AS
+        // replays by logged index, and so does this.
         let (log, rtmr3) = aa_event_log_for_tests(&[start("first")]);
         let mut raw = raw_event(&start("recovered"), AAEL_TAGGED_EVENT_ID, None);
         raw[..4].copy_from_slice(&1u32.to_le_bytes());
-        let digest = &raw[14..14 + 48];
-        let mut h = Sha384::new();
-        h.update(rtmr3);
-        h.update(digest);
-        let mut extended = [0u8; 48];
-        extended.copy_from_slice(&h.finalize());
         let log = with_bytes(&log, &raw);
-        assert!(rtmr3_replays(&log, &quote(&extended)).is_ok());
+        assert!(rtmr3_replays(&log, &quote(&rtmr3)).is_ok());
         assert_eq!(
             latest_successful_start(&log, "a")
                 .unwrap()
                 .unwrap()
                 .compose_hash,
-            "recovered"
+            "first"
         );
-        // Not extended into RTMR3: the replay fails, so it is not believed.
-        assert!(rtmr3_replays(&log, &quote(&rtmr3)).is_err());
     }
 
     #[test]

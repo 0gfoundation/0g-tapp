@@ -985,8 +985,8 @@ pub async fn establish_owner_at_startup(
     };
 
     if let Some(owner) = &owner {
-        pm.set_owner(owner).await;
-
+        // Measured before it takes effect, as ClaimConfig does: a claim the event log does not
+        // show must not hold, nor be persisted for a later process to resume.
         if needs_measurement {
             let measurement_data = serde_json::json!({
                 "operation": measurement_service::OPERATION_NAME_CLAIM_CONFIG,
@@ -996,16 +996,18 @@ pub async fn establish_owner_at_startup(
             })
             .to_string();
 
-            if let Err(e) = measurement_service
+            measurement_service
                 .extend_measurement(
                     measurement_service::OPERATION_NAME_CLAIM_CONFIG,
                     &measurement_data,
                 )
                 .await
-            {
-                error!(error = %e, "Failed to extend claim_config measurement at startup");
-            }
+                .map_err(|e| format!("cannot measure the configured claim of {owner}: {e}"))?;
+        }
 
+        pm.set_owner(owner).await;
+
+        if needs_measurement {
             if let Err(e) = pm.persist_owner().await {
                 tracing::warn!(error = %e, "Failed to persist owner at startup");
             }
