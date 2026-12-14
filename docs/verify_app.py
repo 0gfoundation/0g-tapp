@@ -35,7 +35,8 @@ not checked against attestation.
 
 This script preserves legacy node/KMS verification only. It does not validate or
 authorize the >=0.11.1 identities/key_commitments schema or future evidence.extensions.
-Use tapp-cli >=0.11.1 or Scan's identities_verified result for typed app/TLS identity
+Use tapp-cli >=0.11.1 (>=0.12.0 once an app takes version-2 KMS keys, committed as
+poseidon-bn254-4-v2) or Scan's identities_verified result for typed app/TLS identity
 discovery; absence of legacy kms_keys is not proof that no KMS key was acquired."""
 import sys, os, json, base64, struct, subprocess, re, binascii, hashlib, secrets
 import atexit, shlex, shutil, tempfile
@@ -62,6 +63,53 @@ PROTO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "attestation.pr
 TMP   = tempfile.mkdtemp(prefix="verify_app.")
 atexit.register(shutil.rmtree, TMP, ignore_errors=True)
 ALG   = {4: 20, 0xb: 32, 0xc: 48, 0xd: 64}
+
+def runtime_events(log_b64, quote_b64):
+    """The `tapp.0g.com ...` texts the quote vouches for, and whether it does.
+
+    Read as the AS reads the log: up to its end marker (a header of all ones or all zeros)
+    or the first event that does not fit. RTMR3's events (logged index 4) must all be in the
+    attestation agent's form: tagged AAEL, with SHA-384 of their own bytes as digest. And
+    the log's RTMR3 events must replay to the quote's RTMR3, so that every one was measured;
+    otherwise bytes the AS did not read could be read here as events."""
+    log = base64.b64decode(log_b64); o = 8 + 20
+    ds, = struct.unpack_from('<I', log, o); o += 4 + ds
+    texts, rtmr = [], bytes(48)
+    while o + 12 <= len(log):
+        pcr, et, cnt = struct.unpack_from('<III', log, o)
+        if (pcr, et) in ((0xFFFFFFFF, 0xFFFFFFFF), (0, 0)):
+            break
+        o += 12; sha384 = None
+        for _ in range(cnt):
+            if o + 2 > len(log):
+                return texts, False
+            a, = struct.unpack_from('<H', log, o); n = ALG.get(a, 48)
+            if a == 0xc:
+                sha384 = log[o + 2:o + 2 + n]
+            o += 2 + n
+        if o + 4 > len(log):
+            break
+        dl, = struct.unpack_from('<I', log, o); o += 4
+        if o + dl > len(log):
+            break
+        data = log[o:o + dl]; o += dl
+        if pcr != 4 or et == 0x3:      # RTMR3 by logged index, as the AS replays it
+            continue
+        # Every RTMR3 event must be in the agent's form, so that none can be changed to be
+        # skipped below while its digest still replays.
+        if not (sha384 is not None and et == 0x6 and len(data) >= 8
+                and struct.unpack_from('<I', data, 0)[0] == 0x4141454c
+                and struct.unpack_from('<I', data, 4)[0] == len(data) - 8
+                and hashlib.sha384(data).digest() == sha384):
+            return texts, False
+        rtmr = hashlib.sha384(rtmr + sha384).digest()
+        t = data[8:].decode('utf-8', 'replace')
+        if t.startswith("tapp.0g.com "):
+            texts.append(t)
+    q = base64.b64decode(quote_b64)
+    hdr = {4: 48, 5: 54}.get(struct.unpack_from('<H', q, 0)[0]) if len(q) >= 2 else None
+    return texts, hdr is not None and q[hdr + 472:hdr + 520] == rtmr
+
 print(f"### verifying app_id = {APP}\n")
 
 def cast_call(sig, *args):
@@ -346,8 +394,14 @@ for signer in nodes:
         pl = tm.group(1).split('.')[1]; pl += '=' * (-len(pl) % 4)
         claims = json.loads(base64.urlsafe_b64decode(pl))
         sm = claims.get("submods", {}).get("cpu0", {})
-        as_status = sm.get("ear.status")
-        tdx = sm.get("ear.veraison.annotated-evidence", {}).get("tdx", {})
+        # The AS's token layout changed from dotted names (ear.status,
+        # ear.veraison.annotated-evidence.tdx) to underscored ones (ear_status,
+        # ear_attester_claims.claims); read either, as tapp-cli does.
+        as_status = sm.get("ear.status", sm.get("ear_status"))
+        tdx = sm.get("ear.veraison.annotated-evidence", {}).get("tdx")
+        if tdx is None:
+            attester = sm.get("ear_attester_claims") or {}
+            tdx = attester.get("claims", {}) if attester.get("tee", "tdx") == "tdx" else {}
         tcb = tdx.get("tcb_status"); adv = tdx.get("advisory_ids", [])
         # DEBUG opens the TD's memory to its host: a failure whatever else passes. A TCB
         # trailing Intel's latest is common on clouds: a warning. Revoked: a failure.
@@ -428,11 +482,12 @@ for signer in nodes:
     # production one or unchecked (a dev image's operator has a shell in the TD). Counted
     # before any reconcile failure below, as tapp-cli counts them.
     kms_keys, kms_dropped = kms_entries(kms_raw)
+    texts, rtmr3_ok = runtime_events(j["cc_eventlog"], j["quote"])
     kms_why_not = ("the AS did not verify the quote" if not tm else
                    "the quote does not name this node's signer" if not sig_ok else
                    "the quote is not proven to be made for this request"
                    if fresh is False or (relayed and fresh is not True) else
-                   "the event log does not replay" if not replay_ok else
+                   "the event log does not replay" if not (replay_ok and rtmr3_ok) else
                    "the platform fails" if not platform_ok else
                    "the image is not a published one" if boot_ok is False else
                    "a dev image, whose operator has a shell in the TD" if dev else None)
@@ -440,37 +495,34 @@ for signer in nodes:
     if kms_believed:
         for k in kms_keys:
             kms_seen.setdefault(k["material"], {}).setdefault(k["address"], []).append(signer)
-    # cc_eventlog -> last successful start_app whose compose matches the chain
-    log = base64.b64decode(j["cc_eventlog"]); o = 8 + 20
-    ds, = struct.unpack_from('<I', log, o); o += 4 + ds
-    last = None
+    # cc_eventlog -> what the app runs now: its last successful start_app or start_service
+    # (each states every service's image; a stop clears it), compared with the chain below
+    current = None
     # The states this boot measured for the app, and whether a restarted tapp-server took
     # over one that is neither the latest nor the one before it (a process stopped between
     # measuring a change and recording it leaves the one before): written by something else.
     fields = lambda d: [d.get(k) for k in ("deployer", "compose_hash", "volumes_hash", "image_hash")]
     states, forged = [], False
-    while o + 12 <= len(log):
-        pcr, et = struct.unpack_from('<II', log, o); o += 8
-        cnt, = struct.unpack_from('<I', log, o); o += 4
-        for _ in range(cnt):
-            a, = struct.unpack_from('<H', log, o); o += 2 + ALG.get(a, 48)
-        dl, = struct.unpack_from('<I', log, o); o += 4
-        data = log[o:o+dl]; o += dl
-        if et == 0x6 and dl >= 8:
-            t = data[8:8 + struct.unpack_from('<I', data, 4)[0]].decode('utf-8', 'replace')
-            op = t.split(" ", 2)[1] if t.startswith("tapp.0g.com ") else ""
-            if op == "apps_resumed":
-                d = json.loads(t.split(" ", 2)[2])
-                forged |= any(fields(a) not in states[-2:] for a in d.get("apps", []) if a.get("app_id") == APP)
-            elif op in ("start_app", "start_service", "stop_app"):
-                d = json.loads(t.split(" ", 2)[2])
-                if d.get("app_id") == APP and d.get("result") == "success":
-                    # A stop keeps the owner and clears the rest.
-                    states.append([d.get("deployer"), "", {}, {}] if op == "stop_app" else fields(d))
-                    if op == "start_app" and d.get("compose_hash") == compose_hex:
-                        last = d
+    if not rtmr3_ok:
+        print("  4. FAIL: the event log does not replay to the quoted RTMR3: what it says was "
+              "not all measured")
+        show_kms_keys(kms_keys, kms_dropped, kms_why_not)
+        all_ok = False; continue
+    for t in texts:
+        op = t.split(" ", 2)[1] if t.count(" ") >= 2 else ""
+        if op == "apps_resumed":
+            d = json.loads(t.split(" ", 2)[2])
+            forged |= any(fields(a) not in states[-2:] for a in d.get("apps", []) if a.get("app_id") == APP)
+        elif op in ("start_app", "start_service", "stop_app"):
+            d = json.loads(t.split(" ", 2)[2])
+            if d.get("app_id") == APP and d.get("result") == "success":
+                # A stop keeps the owner and clears the rest.
+                states.append([d.get("deployer"), "", {}, {}] if op == "stop_app" else fields(d))
+                current = None if op == "stop_app" else d
+    last = current if current and current.get("compose_hash") == compose_hex else None
     if not last:
-        print("  4. FAIL: no successful start_app whose compose matches the chain")
+        print("  4. FAIL: what the app runs now (its last successful start_app or start_service) "
+              "does not match the chain's compose, or it is not running")
         show_kms_keys(kms_keys, kms_dropped, kms_why_not)
         all_ok = False; continue
     ev_vol = b"".join(k.encode() + b":" + bytes.fromhex(v) + b"\n"

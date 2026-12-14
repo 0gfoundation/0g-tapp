@@ -1,8 +1,12 @@
 # Generic KMS material and typed identities
 
-`GetSecretResource(app_id, material)` returns algorithm-neutral 32-byte secret bytes,
-`commitment_scheme`, a canonical 32-byte big-endian `commitment`, and
-`measured_in_evidence`. It does not interpret every secret as a secp256k1 key.
+`GetSecretResource(app_id, material[, key_version])` returns algorithm-neutral 32-byte secret
+bytes, `commitment_scheme`, a canonical 32-byte big-endian `commitment`,
+`measured_in_evidence` and `key_version`. It does not interpret every secret as a secp256k1 key.
+`key_version` (tapp-server ≥0.12.0) picks between the two keys the KMS has for a material:
+1, as always, from its BLS master alone; 2, from the BLS master and its symmetric master K
+together, which a quantum computer cannot recompute from anything public. See
+[KMS.md](KMS.md#version-2-keys).
 A successful response is released only after its SHA-384 runtime measurement was
 written. TLS, the dedicated app signer, and encrypted-volume provisioning follow
 this same rule. Failed measurements publish no new runtime metadata.
@@ -13,8 +17,10 @@ The removed `key_type` and `x25519` protobuf numbers are reserved, not reused.
 Use the dedicated `GetAppSigner(app_id)` for the stable application signing key:
 it consumes `70726f7669646572` (hex `provider`) and uses its raw secret as a
 secp256k1 scalar, preserving existing sandbox provider addresses. Application TLS
-uses `746c73` (hex `tls`) as a raw P-256 scalar. Local TLS derivation remains
-`SHA256("tapp-tls-v1" || node_private_key)`.
+uses `746c73` (hex `tls`) as a raw P-256 scalar. A `local` TLS key comes from the
+node's key tree — HKDF-SHA256 of a per-process root under `tapp/key-tree/v1/app-tls` and
+the app_id (`tapp-common/src/app_key/tree.rs`) — beside the signer rather than from it
+(tapp-server ≥0.12.0; before, `SHA256("tapp-tls-v1" || node_private_key)`).
 
 ## Frozen commitment relation
 
@@ -44,6 +50,29 @@ C = 0x0d2e61c0c36e0879b239181b05600f6e64fec76cc972c63198b0286533460ab3
 The shared implementation also pins the independent circomlib
 `Poseidon4(1,2,3,4)` result in a known-answer test.
 
+### Version-2 keys
+
+A version-2 key is committed under the scheme `poseidon-bn254-4-v2`: the same relation with
+the tag `"tapp-kms-commit-v2"` in place of `"tapp-kms-commit-v1"`. The two keys of one material
+are different keys, and an app moving its data from one to the other takes both, so evidence
+may carry one commitment per material **and scheme**; two under one scheme is still the
+substitution a verifier refuses. The version is in the relation, not only in the label: the same
+secret bytes give different commitments under the two schemes. For the vector above under
+version 2:
+
+```text
+C = 0x11736da95b5782379950e5a84a54510eafd9f786eb3a0454efa4ae999cdf2f94
+```
+
+A verifier that knows only `poseidon-bn254-4-v1` (tapp-cli before 0.12.0) refuses a node
+whose evidence has the other as `unsupported commitment scheme`.
+
+Is the commitment itself safe against a quantum computer? It is a hash: Poseidon uses BN254's
+scalar field for its arithmetic, not the curve's group, so Shor's algorithm has nothing to
+attack, and recovering a 32-byte secret from `C` costs Grover about 2¹²⁸. A future proof
+system over BN254 (Groth16, PLONK with KZG) would be another matter — its soundness rests on
+discrete logarithms — but no proof is produced today.
+
 ## Using another algorithm
 
 The application chooses a distinct material and adapts the secret locally. For
@@ -52,6 +81,8 @@ example, an application using X25519 can depend on `x25519-dalek` itself:
 ```rust,ignore
 let material = hex::encode(b"myapp/x25519/v1");
 let resource = tapp_common::kms::get_secret(&mut trusted_local_tapp, app_id, &material).await?;
+// Or its version-2 key (tapp-server >= 0.12.0, a KMS with version-2 keys): a different key.
+// let resource = tapp_common::kms::get_secret_for(&mut trusted_local_tapp, app_id, &material, 2).await?;
 // The helper checks C against the returned bytes and requested app/material,
 // and requires the acquisition to have been measured.
 let private = x25519_dalek::StaticSecret::from(resource.secret);

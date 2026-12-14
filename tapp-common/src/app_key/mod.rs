@@ -1,9 +1,13 @@
 use crate::error::{DockerError, TappResult};
+pub use tree::{KeyTree, Purpose};
 use k256::ecdsa::{signature::Signer, signature::Verifier, Signature, SigningKey, VerifyingKey};
 use sha3::{Digest, Keccak256};
 use std::collections::HashMap;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
+use zeroize::Zeroizing;
+
+mod tree;
 
 /// Ethereum key pair
 #[derive(Clone)]
@@ -15,16 +19,14 @@ pub struct EthKeyPair {
 
 /// Application key service.
 ///
-/// One **common signer** is generated randomly at startup (so it rotates with
-/// every boot, like everything TEE-derived here), and every app signer is
-/// DERIVED from it: `keccak("tapp-app-signer-v1" || common_priv || app_id)`.
-/// The common signer is the node's own identity — it exists before any app
-/// does, it is what `GetEvidence` attests when no app_id is given, and the
-/// daemon's TLS listener key derives from it, which is what lets a client pin
-/// the management channel against attested evidence instead of trusting the
-/// network. The empty app_id resolves to the common signer everywhere.
-/// KBS/KMS secret retrieval is handled separately via kms_client.
+/// Every key here comes from one [`KeyTree`]: a random root per process, from which the
+/// node's **common signer** and each app's signer, TLS secret and root secret are derived,
+/// each under a purpose of its own. The common signer is the node's own identity — it
+/// exists before any app does, it is what `GetEvidence` attests when no app_id is given,
+/// and the empty app_id resolves to it everywhere. The root rotates with the process, so
+/// all of these do too. KBS/KMS secret retrieval is handled separately via kms_client.
 pub struct AppKeyService {
+    tree: KeyTree,
     /// The node's common key pair, fixed for the process lifetime.
     common: EthKeyPair,
     /// Derived-key cache: app_id -> EthKeyPair
@@ -33,51 +35,67 @@ pub struct AppKeyService {
 
 impl AppKeyService {
     pub fn new() -> Self {
-        let common = Self::generate_eth_keypair()
-            .expect("OS randomness must be available to generate the common signer");
+        Self::with_tree(KeyTree::generate())
+    }
+
+    fn with_tree(tree: KeyTree) -> Self {
+        let common = Self::keypair_from_signing_key(tree.signing_key(Purpose::NodeSigner))
+            .expect("a derived signing key always has a public key");
         info!(
             common_signer = %format!("0x{}", hex::encode(&common.eth_address)),
-            "Initialized app key service (common signer generated; app keys derive from it)"
+            "Initialized app key service (key tree rooted this boot; every key derives from it)"
         );
         Self {
+            tree,
             common,
             app_keys: Mutex::new(HashMap::new()),
         }
     }
 
-    /// The node's common key pair. Public counterpart of every derived app key.
+    /// A service with a fixed root, so a test can pin what it derives.
+    #[cfg(test)]
+    pub(crate) fn with_root(root: [u8; 32]) -> Self {
+        Self::with_tree(KeyTree::from_root(root))
+    }
+
+    /// The node's common key pair: its own signer, the identity of the node itself.
     pub fn common_key(&self) -> &EthKeyPair {
         &self.common
     }
 
-    /// Generate a fresh random Ethereum key pair (used only for the common signer).
-    fn generate_eth_keypair() -> TappResult<EthKeyPair> {
-        use k256::elliptic_curve::rand_core::OsRng;
-        let signing_key = SigningKey::random(&mut OsRng);
-        Self::keypair_from_signing_key(signing_key)
+    /// Derive an app's key pair from the tree — from the app's root secret, one level down.
+    /// Deterministic per root, and one-way: the app's key says nothing about its root secret,
+    /// the node root, the node signer, or any other app's key.
+    fn derive_eth_keypair(&self, app_id: &str) -> TappResult<EthKeyPair> {
+        Self::keypair_from_signing_key(self.tree.signing_key(Purpose::AppSigner(app_id)))
     }
 
-    /// Deterministically derive an app's key pair from the common signer.
-    /// Domain-separated and one-way: the app key says nothing about the common
-    /// key, and distinct app_ids can never collide. The counter handles the
-    /// astronomically unlikely hash-not-a-valid-scalar case.
-    fn derive_eth_keypair(&self, app_id: &str) -> TappResult<EthKeyPair> {
-        for counter in 0u8..=255 {
-            let mut hasher = Keccak256::new();
-            hasher.update(b"tapp-app-signer-v1");
-            hasher.update(&self.common.private_key);
-            hasher.update(app_id.as_bytes());
-            hasher.update([counter]);
-            let candidate = hasher.finalize();
-            if let Ok(signing_key) = SigningKey::from_slice(&candidate) {
-                return Self::keypair_from_signing_key(signing_key);
-            }
+    /// The secret the TLS key for `app_id` is made from — the node's own (:50052) for the
+    /// empty app_id. Only the `local` TLS source uses this; `kms` takes its secret from the
+    /// KMS.
+    pub fn tls_secret(&self, app_id: &str) -> Zeroizing<[u8; 32]> {
+        if app_id.is_empty() {
+            self.tree.secret(Purpose::NodeTls)
+        } else {
+            self.tree.secret(Purpose::AppTls(app_id))
         }
-        Err(DockerError::ContainerOperationFailed {
-            operation: "derive_app_key".to_string(),
-            reason: "no valid scalar in 256 attempts (statistically impossible)".to_string(),
-        }
-        .into())
+    }
+
+    /// The LUKS passphrase of the app's `scratch` volume. From the tree, so it dies with the
+    /// root — which IS the scratch lifetime: after a restart it no longer opens the old
+    /// volume, and `ensure_scratch` wipes and recreates it.
+    pub fn scratch_secret(&self, app_id: &str) -> Zeroizing<[u8; 32]> {
+        self.tree.secret(Purpose::AppScratch(app_id))
+    }
+
+    /// The app's root secret for this boot (`GetAppSecretKey.root_secret`): 32 bytes for
+    /// the app to derive symmetric and post-quantum keys of its own from, and what its signer
+    /// is derived from. Symmetric, and every derivation from it one-way, so a quantum
+    /// adversary has nothing to start from: recovering the signer's private key from its
+    /// public one gives nothing back. `None` for the empty app_id: the node has no root
+    /// secret to hand out.
+    pub fn root_secret(&self, app_id: &str) -> Option<Zeroizing<[u8; 32]>> {
+        (!app_id.is_empty()).then(|| self.tree.secret(Purpose::AppRoot(app_id)))
     }
 
     fn keypair_from_signing_key(signing_key: SigningKey) -> TappResult<EthKeyPair> {
@@ -121,10 +139,7 @@ impl AppKeyService {
             return Ok(key_pair.clone());
         }
 
-        info!(
-            app_id = %app_id,
-            "Deriving app key from the common signer"
-        );
+        info!(app_id = %app_id, "Deriving app key from the key tree");
         let key_pair = self.derive_eth_keypair(app_id)?;
 
         // Cache it (derivation is deterministic; the cache is an optimization)
@@ -341,8 +356,7 @@ mod tests {
 
     #[test]
     fn test_sign_and_verify() {
-        // Generate a test key pair
-        let key_pair = AppKeyService::generate_eth_keypair().unwrap();
+        let key_pair = AppKeyService::with_root([3; 32]).common_key().clone();
 
         // Test message
         let message = b"Hello, TAPP!";

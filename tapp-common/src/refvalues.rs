@@ -64,7 +64,8 @@ impl Measured {
 }
 
 /// The boot-chain digests in the AS token's parsed event log
-/// (`ear.veraison.annotated-evidence.tdx.uefi_event_logs`).
+/// (`ear.veraison.annotated-evidence.tdx.uefi_event_logs`, or
+/// `ear_attester_claims.claims.uefi_event_logs` in the AS's later spelling).
 ///
 /// | component        | event                            | matched on                      |
 /// |------------------|----------------------------------|---------------------------------|

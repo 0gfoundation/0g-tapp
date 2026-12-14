@@ -5,7 +5,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// A commitment to a version-1 KMS key: the one the KMS derives from its BLS master alone.
 pub const COMMITMENT_SCHEME: &str = "poseidon-bn254-4-v1";
+/// A commitment to a version-2 KMS key (0g-kms `/app-key` `version: 2`): the one derived from
+/// the BLS master and the KMS's symmetric master K together. The same Poseidon relation under
+/// its own context tag (`kms::commitment_for`), so the two keys of one material are two
+/// commitments, and neither can stand for the other.
+pub const COMMITMENT_SCHEME_V2: &str = "poseidon-bn254-4-v2";
+
+/// The commitment scheme for a KMS key version, `None` for a version there is none for.
+pub fn commitment_scheme(key_version: u32) -> Option<&'static str> {
+    match key_version {
+        1 => Some(COMMITMENT_SCHEME),
+        2 => Some(COMMITMENT_SCHEME_V2),
+        _ => None,
+    }
+}
 pub const APP_SIGNER_MATERIAL: &str = "70726f7669646572";
 pub const TLS_MATERIAL: &str = "746c73";
 pub const RAW_SCALAR: &str = "raw-scalar-v1";
@@ -20,8 +35,12 @@ pub struct KeyCommitment {
     pub scheme: String,
 }
 impl KeyCommitment {
+    /// The version of the KMS key this commits to, named by its scheme.
+    pub fn key_version(&self) -> Option<u32> {
+        (1..=2).find(|v| commitment_scheme(*v) == Some(self.scheme.as_str()))
+    }
     pub fn problem(&self) -> Option<&'static str> {
-        if self.scheme != COMMITMENT_SCHEME {
+        if self.key_version().is_none() {
             return Some("unsupported commitment scheme");
         }
         if !canonical_hex(&self.material, None) || self.material.len() > 512 {
@@ -213,8 +232,38 @@ fn canonical_hex(s: &str, bytes: Option<usize>) -> bool {
 pub struct MetadataLog {
     commitments: BTreeMap<String, BTreeMap<(String, String, String), KeyCommitment>>,
     identities: BTreeMap<String, BTreeMap<(String, String, String, String), KeyIdentity>>,
+    /// Per app, the commitments some event says were taken over a KMS connection checked
+    /// against attestation (`kms_attested: true`).
+    attested: BTreeMap<String, std::collections::BTreeSet<(String, String, String)>>,
 }
 impl MetadataLog {
+    fn commitment_key(c: &KeyCommitment) -> (String, String, String) {
+        (c.material.clone(), c.scheme.clone(), c.commitment.clone())
+    }
+    pub fn record_attested(&mut self, app_id: &str, commitment: &KeyCommitment) {
+        self.attested
+            .entry(app_id.into())
+            .or_default()
+            .insert(Self::commitment_key(commitment));
+    }
+    /// Whether this boot's events already say all that a new event for this acquisition
+    /// would: the commitment, the identity if one is given, and an attested connection if
+    /// this one was. A key taken again adds nothing a verifier reads, only another event
+    /// that every later verification carries (0g-tapp#183).
+    pub fn already_measured(
+        &self,
+        app_id: &str,
+        commitment: &KeyCommitment,
+        identity: Option<&KeyIdentity>,
+        attested: bool,
+    ) -> bool {
+        self.contains(app_id, commitment, identity)
+            && (!attested
+                || self
+                    .attested
+                    .get(app_id)
+                    .is_some_and(|s| s.contains(&Self::commitment_key(commitment))))
+    }
     pub fn record(
         &mut self,
         app_id: &str,
@@ -261,14 +310,35 @@ impl MetadataLog {
                 .unwrap_or_default(),
         )
     }
+    /// Looked up by key, not by copying the app's whole log per call: an app can hold
+    /// thousands of commitments, and a verifier asks once for each.
     pub fn contains(
         &self,
         app_id: &str,
         commitment: &KeyCommitment,
         identity: Option<&KeyIdentity>,
     ) -> bool {
-        let (ids, refs) = self.of(app_id);
-        refs.contains(commitment) && identity.is_none_or(|id| ids.contains(id))
+        let has_ref = self
+            .commitments
+            .get(app_id)
+            .and_then(|m| m.get(&Self::commitment_key(commitment)))
+            .is_some_and(|c| c == commitment);
+        has_ref
+            && identity.is_none_or(|id| {
+                let key = (
+                    id.role.clone(),
+                    id.algorithm.clone(),
+                    id.public_key.clone(),
+                    id.key_ref
+                        .as_ref()
+                        .map(|r| r.commitment.clone())
+                        .unwrap_or_default(),
+                );
+                self.identities
+                    .get(app_id)
+                    .and_then(|m| m.get(&key))
+                    .is_some_and(|x| x == id)
+            })
     }
     pub fn restore(cc_eventlog: &str) -> anyhow::Result<Self> {
         let mut log = Self::default();
@@ -290,6 +360,9 @@ impl MetadataLog {
                 .get("identity")
                 .and_then(|v| serde_json::from_value::<KeyIdentity>(v.clone()).ok())
                 .filter(|id| id.problem().is_none() && id.key_ref.as_ref() == Some(&c));
+            if event["kms_attested"].as_bool() == Some(true) {
+                log.record_attested(app_id, &c);
+            }
             log.record(app_id, c, identity);
         }
         Ok(log)
@@ -366,23 +439,11 @@ mod tests {
         assert!(c.problem().is_none());
     }
     fn event_log(events: &[serde_json::Value]) -> String {
-        use base64::Engine;
-        let mut bytes = vec![0; 28];
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        for event in events {
-            let text = format!("tapp.0g.com get_secret_resource {event}");
-            let mut data = vec![0; 4];
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-            bytes.extend_from_slice(&4u32.to_le_bytes());
-            bytes.extend_from_slice(&6u32.to_le_bytes());
-            bytes.extend_from_slice(&1u32.to_le_bytes());
-            bytes.extend_from_slice(&0xcu16.to_le_bytes());
-            bytes.extend_from_slice(&[0; 48]);
-            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&data);
-        }
-        base64::engine::general_purpose::STANDARD.encode(bytes)
+        let texts: Vec<String> = events
+            .iter()
+            .map(|e| format!("tapp.0g.com get_secret_resource {e}"))
+            .collect();
+        crate::verify::aa_event_log_for_tests(&texts).0
     }
     #[test]
     fn measured_metadata_restores_without_fetching_a_secret() {
@@ -404,5 +465,34 @@ mod tests {
         let log = MetadataLog::restore(&event_log(&[e])).unwrap();
         assert!(log.of("sandbox").0.is_empty());
         assert_eq!(log.of("sandbox").1, vec![c]);
+    }
+    #[test]
+    fn a_key_taken_again_is_measured_again_only_when_the_event_would_say_more() {
+        let id = key();
+        let c = id.key_ref.clone().unwrap();
+        let unchecked = serde_json::json!({"app_id":"sandbox","material":c.material,
+            "result":"success","key_commitment":c,"kms_attested":false});
+        let log = MetadataLog::restore(&event_log(&[unchecked.clone()])).unwrap();
+        assert!(log.already_measured("sandbox", &c, None, false));
+        // Over a checked connection now: that is new, and a verifier reads it.
+        assert!(!log.already_measured("sandbox", &c, None, true));
+        // So is an identity no event declared, and another app taking the same commitment.
+        assert!(!log.already_measured("sandbox", &c, Some(&id), false));
+        assert!(!log.already_measured("other", &c, None, false));
+
+        let mut checked = unchecked;
+        checked["kms_attested"] = true.into();
+        checked["identity"] = serde_json::json!(id);
+        let log = MetadataLog::restore(&event_log(&[checked])).unwrap();
+        assert!(log.already_measured("sandbox", &c, Some(&id), true));
+        assert!(log.already_measured("sandbox", &c, None, false));
+
+        let other = crate::kms::commitment("sandbox", "ab", &[3; 32]).unwrap();
+        assert!(!log.already_measured("sandbox", &other, None, false));
+        let mut log = MetadataLog::default();
+        log.record("sandbox", other.clone(), None);
+        assert!(!log.already_measured("sandbox", &other, None, true));
+        log.record_attested("sandbox", &other);
+        assert!(log.already_measured("sandbox", &other, None, true));
     }
 }

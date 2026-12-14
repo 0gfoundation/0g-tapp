@@ -125,11 +125,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|k| k.node_urls.clone())
             .unwrap_or_default();
 
+        // What a configured claim takes effect with, persisted beside the owner so that a
+        // restarted process resumes it rather than finding none.
+        let claimed = tapp_server::ClaimedRuntimeConfig::state_path(&config).map(|path| {
+            (
+                path,
+                tapp_server::ClaimedRuntimeConfig {
+                    kbs_node_urls: kbs_urls.clone(),
+                    tls_key_source: config.server.tls_key_source.as_str().to_string(),
+                    scan_url: String::new(),
+                    scan_public_key: String::new(),
+                },
+            )
+        });
         match tapp_server::establish_owner_at_startup(
             pm,
             &measurement_service,
             config_owner,
             &kbs_urls,
+            claimed.as_ref().map(|(p, c)| (p.as_path(), c)),
         )
         .await
         {
@@ -186,9 +200,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Always serve TCP on bind_address. When unix_socket_path is set, ADDITIONALLY
     // serve the same service on a Unix domain socket — so same-host clients (e.g. a
     // Docker container fetching its key via get-app-secret-key) can use the socket
-    // while remote clients keep using TCP :50051. Both listeners share the service;
-    // each keeps its native connect-info, so remote_addr()-based local-only checks
-    // behave correctly (TCP => Some(ip), Unix socket => None).
+    // while remote clients keep using TCP :50051. Both listeners share the service.
+    // Local-only checks look for the Unix socket's own UdsConnectInfo, never at
+    // remote_addr() being None: the bound-TLS listener (:50052) has no TCP connect-info
+    // either, so remote_addr() is None there too (see bound_tls/server.rs).
     let addr: SocketAddr = bind_address
         .parse()
         .map_err(|e| format!("Invalid bind address '{}': {}", bind_address, e))?;
@@ -216,15 +231,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|e| format!("cannot bind tls listener {tls_addr}: {e}"))?;
         // Derived from the common signer, not random: GetEvidence (no app_id)
         // attests this key's hash, so clients can bootstrap a pin from evidence.
-        let identity =
-            tonic::transport::Identity::from_pem(&node_tls.cert_pem, &node_tls.key_pem);
+        // The handshake is ours, not tonic's (tapp_common::bound_tls::server): TLS 1.3 only,
+        // and each connection's exporter goes to GetEvidence, which binds the evidence to it.
+        // gRPC is HTTP/2; tonic offers h2 itself when it owns the TLS, here we do.
+        let tls_config = std::sync::Arc::new(tapp_common::bound_tls::server::server_config(
+            &node_tls.cert_pem,
+            &node_tls.key_pem,
+            &[b"h2"],
+        )?);
         let tls_server = Server::builder()
-            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
-            .map_err(|e| format!("tls config: {e}"))?
             .layer(layer.clone())
             .add_service(grpc.clone())
-            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(tls_listener));
-        info!("🔐 TAPP gRPC TLS listener on {} (self-signed, per-boot)", tls_addr);
+            .serve_with_incoming(tapp_common::bound_tls::server::incoming(
+                tls_listener,
+                tls_config,
+            ));
+        info!(
+            "🔐 TAPP gRPC TLS listener on {} (self-signed, per-boot, TLS 1.3)",
+            tls_addr
+        );
         tokio::spawn(async move {
             if let Err(e) = tls_server.await {
                 error!("Server error (tls): {}", e);

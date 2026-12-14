@@ -50,12 +50,14 @@ impl IdentityVerification {
         if identities.is_empty() {
             return fail("typed node identity is missing");
         }
+        // One commitment per material and scheme: the version-1 and the version-2 key of one
+        // material are two keys, and both are taken while an app moves from one to the other.
         let mut materials = BTreeSet::new();
         for key in &key_commitments {
             if let Some(problem) = key.problem() {
                 return fail(problem);
             }
-            if !materials.insert(&key.material) {
+            if !materials.insert((&key.material, &key.scheme)) {
                 return fail("conflicting or duplicate commitment material");
             }
         }
@@ -127,7 +129,10 @@ impl IdentityVerification {
         let mut materials = std::collections::BTreeMap::new();
         for reference in &logged_keys {
             if materials
-                .insert(&reference.material, &reference.commitment)
+                .insert(
+                    (&reference.material, &reference.scheme),
+                    &reference.commitment,
+                )
                 .is_some_and(|old| old != &reference.commitment)
             {
                 return Err("the measured log has conflicting commitments for one material".into());
@@ -219,22 +224,11 @@ mod tests {
     }
 
     fn event_log(events: &[Value]) -> String {
-        let mut log = vec![0u8; 28];
-        log.extend_from_slice(&0u32.to_le_bytes());
-        for event in events {
-            let text = format!("tapp.0g.com get_secret_resource {event}");
-            let mut data = vec![0u8; 4];
-            data.extend_from_slice(&(text.len() as u32).to_le_bytes());
-            data.extend_from_slice(text.as_bytes());
-            log.extend_from_slice(&4u32.to_le_bytes());
-            log.extend_from_slice(&6u32.to_le_bytes());
-            log.extend_from_slice(&1u32.to_le_bytes());
-            log.extend_from_slice(&0xcu16.to_le_bytes());
-            log.extend_from_slice(&[0; 48]);
-            log.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            log.extend_from_slice(&data);
-        }
-        base64::engine::general_purpose::STANDARD.encode(log)
+        let texts: Vec<String> = events
+            .iter()
+            .map(|e| format!("tapp.0g.com get_secret_resource {e}"))
+            .collect();
+        crate::verify::aa_event_log_for_tests(&texts).0
     }
 
     fn read(value: &Value, signer: &str, pin: &str) -> IdentityVerification {
@@ -304,6 +298,46 @@ mod tests {
         extra.push(conflict);
         let mut out = read(&raw, &signer, &pin);
         out.reconcile_log(&event_log(&extra), "sandbox");
+        assert!(out.error.is_some());
+    }
+
+    #[test]
+    fn one_material_may_have_a_version_1_and_a_version_2_key_but_one_of_each() {
+        // An app moving its volume to a version-2 key takes both keys of "fde" in one boot.
+        let (mut raw, mut events, signer, pin) = fixture();
+        let v1 = crate::kms::commitment("sandbox", "666465", &[4; 32]).unwrap();
+        let v2 = crate::kms::commitment_for(2, "sandbox", "666465", &[5; 32]).unwrap();
+        for c in [&v1, &v2] {
+            raw["key_commitments"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(c));
+            events.push(
+                json!({"app_id":"sandbox","result":"success","material":"666465",
+                "key_commitment":c,"kms_attested":true,"kms_url":"https://kms:9443"}),
+            );
+        }
+        let mut out = read(&raw, &signer, &pin);
+        assert!(out.error.is_none(), "{:?}", out.error);
+        out.reconcile_log(&event_log(&events), "sandbox");
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.key_commitments.len(), 4);
+
+        // Two version-2 keys of one material is the substitution this check exists for.
+        let other = crate::kms::commitment_for(2, "sandbox", "666465", &[6; 32]).unwrap();
+        let mut twice = raw.clone();
+        twice["key_commitments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(other));
+        assert!(read(&twice, &signer, &pin).error.is_some());
+        let mut logged_twice = events.clone();
+        logged_twice.push(
+            json!({"app_id":"sandbox","result":"success","material":"666465",
+            "key_commitment":other,"kms_attested":true,"kms_url":"https://kms:9443"}),
+        );
+        let mut out = read(&raw, &signer, &pin);
+        out.reconcile_log(&event_log(&logged_twice), "sandbox");
         assert!(out.error.is_some());
     }
 

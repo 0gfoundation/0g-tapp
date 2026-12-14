@@ -121,6 +121,9 @@ values and sets the AR4SI `executables` claim (3 = matched).
   - **Shared remote AS** (RVPS not writable): inject the values into a copy of the policy at
     registration time, registered under id `0g-tapp-<boot_format>-<version>-<env>` —
     `verifier/register-shared-as.sh <boot_format> <version> <env> [owner] [as-endpoint]`.
+- Client of a self-hosted AS: `tapp-cli verify-app --as-endpoint 127.0.0.1:50004`, no pin —
+  through an SSH tunnel if it runs elsewhere. Named unpinned on another host, verify-app shows
+  its verdict with a reminder, and `--attest-connection` refuses it.
 - Client: `tapp-cli verify-app --as-endpoint https://<as>:50004 --as-pubkey <its pin>
   --policy-ids 0g-tapp-<boot_format>-<version>-<env>` (e.g. `0g-tapp-uki-v0.11.1-prod`; the
   hosted AS and its pin are in [TAPPSCAN.md](TAPPSCAN.md)) adds the AS policy's verdict. Since tapp-cli 0.9.0 the client

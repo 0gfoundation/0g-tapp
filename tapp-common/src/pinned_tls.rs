@@ -134,13 +134,37 @@ impl ServerCertVerifier for PinnedKeys {
     }
 }
 
+/// The start of every client config here: the default protocol versions, or TLS 1.3 alone
+/// (what `bound_tls` needs — see there).
+pub(crate) fn builder(
+    tls13_only: bool,
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    // ring, named rather than taken from the process default: a binary that also links
+    // another provider has no default, and rustls would panic choosing one.
+    let b = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ));
+    if tls13_only {
+        b.with_protocol_versions(&[&rustls::version::TLS13])
+    } else {
+        b.with_safe_default_protocol_versions()
+    }
+    .expect("ring supports TLS 1.2 and 1.3")
+}
+
 /// A rustls config that accepts only peers holding one of `expected`.
 ///
 /// Shared by the HTTP client below and by gRPC, so both hops decide trust the same way
 /// and cannot drift into two conventions.
 pub fn client_config(expected: impl IntoIterator<Item = String>) -> rustls::ClientConfig {
-    rustls::ClientConfig::builder()
-        .dangerous()
+    pinned_config(builder(false), expected)
+}
+
+pub(crate) fn pinned_config(
+    b: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+    expected: impl IntoIterator<Item = String>,
+) -> rustls::ClientConfig {
+    b.dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedKeys::new(expected)))
         .with_no_client_auth()
 }
@@ -153,6 +177,12 @@ pub fn client_config(expected: impl IntoIterator<Item = String>) -> rustls::Clie
 /// suppress the expected value would otherwise be able to switch the check off. Every caller
 /// must say so in its output; a silent use of this is a bug.
 pub fn accept_any_config() -> rustls::ClientConfig {
+    accept_any_with(builder(false))
+}
+
+pub(crate) fn accept_any_with(
+    b: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+) -> rustls::ClientConfig {
     #[derive(Debug)]
     struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
 
@@ -188,8 +218,7 @@ pub fn accept_any_config() -> rustls::ClientConfig {
         }
     }
 
-    rustls::ClientConfig::builder()
-        .dangerous()
+    b.dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))))
@@ -207,9 +236,7 @@ pub async fn grpc_channel(
     url: &str,
     expected: Vec<String>,
 ) -> Result<tonic::transport::Channel, String> {
-    use std::sync::Arc;
     use tokio_rustls::TlsConnector;
-    use tonic::transport::Endpoint;
 
     let uri: http::Uri = url.parse().map_err(|e| format!("bad endpoint {url}: {e}"))?;
     let host = uri.host().ok_or("endpoint has no host")?.to_string();
@@ -225,12 +252,7 @@ pub async fn grpc_channel(
     config.alpn_protocols = vec![b"h2".to_vec()];
     let config = Arc::new(config);
 
-    // The TLS is done in the connector below, so tonic must not try to do its own on top
-    // — an https scheme makes it want to, and the two layers collide. The scheme here only
-    // selects tonic's behaviour; what actually goes over the wire is the connector's.
-    let plain = url.replacen("https://", "http://", 1);
-    Endpoint::from_shared(plain)
-        .map_err(|e| format!("endpoint: {e}"))?
+    plain_endpoint(url)?
         .connect_with_connector(tower::service_fn(move |_| {
             let (host, config) = (host.clone(), config.clone());
             async move {
@@ -245,23 +267,35 @@ pub async fn grpc_channel(
             }
         }))
         .await
-        .map_err(|e| {
-            // tonic flattens the connector's error into "transport error", which reads as
-            // a network fault. A pin failure is the opposite of that — the peer answered,
-            // and what it presented is not what the attestation vouches for. Sending an
-            // operator to check connectivity instead would waste the whole diagnosis.
-            let mut src: &dyn std::error::Error = &e;
-            let mut deepest = e.to_string();
-            while let Some(next) = src.source() {
-                deepest = next.to_string();
-                src = next;
-            }
-            if deepest.contains("is not among the") {
-                format!("{url}: {deepest}")
-            } else {
-                format!("connect {url}: {e}")
-            }
-        })
+        .map_err(|e| describe_connect_error(url, &e))
+}
+
+/// A tonic endpoint for `url` that leaves TLS to the connector.
+///
+/// The TLS is done in the connector, so tonic must not try to do its own on top — an https
+/// scheme makes it want to, and the two layers collide. The scheme here only selects tonic's
+/// behaviour; what actually goes over the wire is the connector's.
+pub(crate) fn plain_endpoint(url: &str) -> Result<tonic::transport::Endpoint, String> {
+    let plain = url.replacen("https://", "http://", 1);
+    tonic::transport::Endpoint::from_shared(plain).map_err(|e| format!("endpoint: {e}"))
+}
+
+/// tonic flattens the connector's error into "transport error", which reads as a network
+/// fault. A pin failure is the opposite of that — the peer answered, and what it presented
+/// is not what the attestation vouches for. Sending an operator to check connectivity
+/// instead would waste the whole diagnosis.
+pub(crate) fn describe_connect_error(url: &str, e: &(dyn std::error::Error + 'static)) -> String {
+    let mut src: &dyn std::error::Error = e;
+    let mut deepest = e.to_string();
+    while let Some(next) = src.source() {
+        deepest = next.to_string();
+        src = next;
+    }
+    if deepest.contains("is not among the") {
+        format!("{url}: {deepest}")
+    } else {
+        format!("connect {url}: {e}")
+    }
 }
 
 #[cfg(test)]

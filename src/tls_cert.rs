@@ -151,20 +151,6 @@ pub fn public_key_sha256_hex(spki_der: &[u8]) -> String {
     hex::encode(Sha256::digest(spki_der))
 }
 
-/// The TLS key belonging to an app signer, for the local (no-KMS) source.
-///
-/// Hashed with a domain separator rather than used directly: the signer is a secp256k1
-/// scalar and this must be a P-256 one, ranges differ, and one key doing two jobs on two
-/// curves is how cross-protocol mistakes start. Hashing also makes the derivation one-way,
-/// so possession of the TLS key says nothing about the signer — which matters, because the
-/// signer is the identity that signs chain transactions and decrypts KMS payloads.
-pub fn derive_from_signer(signer_private_key: &[u8]) -> Vec<u8> {
-    let mut h = Sha256::new();
-    h.update(b"tapp-tls-v1");
-    h.update(signer_private_key);
-    h.finalize().to_vec()
-}
-
 /// Turn derived bytes into a certificate, asking `ca_url` to sign when one is set.
 ///
 /// Without a CA the certificate is self-signed and the signing request is returned
@@ -387,35 +373,13 @@ mod material {
 mod local_derivation {
     use super::*;
 
-    const SIGNER: [u8; 32] = [0x7f; 32];
-
-    #[test]
-    fn the_tls_key_is_not_the_signer_key() {
-        // Reusing the signer scalar directly would put one key on two curves doing two
-        // jobs — and would mean holding the TLS key implies holding the chain identity.
-        assert_ne!(derive_from_signer(&SIGNER), SIGNER.to_vec());
-    }
-
-    #[test]
-    fn the_same_signer_always_gives_the_same_tls_key() {
-        // Within one boot the signer does not change, so neither may this: an app asking
-        // twice must get the same certificate rather than silently rotating.
-        assert_eq!(derive_from_signer(&SIGNER), derive_from_signer(&SIGNER));
-    }
-
-    #[test]
-    fn a_different_signer_gives_a_different_tls_key() {
-        // The point of the local source: the key is bound to this instance, and a restart
-        // re-derives the signer, so the TLS key must move with it.
-        assert_ne!(derive_from_signer(&SIGNER), derive_from_signer(&[0x11; 32]));
-    }
-
     #[tokio::test]
     async fn a_locally_derived_secret_is_a_usable_p256_key() {
-        // sha256 output is uniform over 32 bytes, so it can in principle fall outside the
+        // An HKDF output is uniform over 32 bytes, so it can in principle fall outside the
         // P-256 order. Checking a real derivation reaches a certificate keeps that from
         // being a theory nobody tested.
-        let id = build("demo", &derive_from_signer(&SIGNER), "local", None)
+        let keys = tapp_common::app_key::AppKeyService::new();
+        let id = build("demo", keys.tls_secret("demo").as_slice(), "local", None)
             .await
             .unwrap();
         assert_eq!(id.key_source, "local");
