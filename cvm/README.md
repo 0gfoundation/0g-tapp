@@ -131,7 +131,7 @@ export LIBGUESTFS_BACKEND=direct
   is required in custom mode only.
 - tapp-server is downloaded by default from GitHub v0.10.0 (`TAPP_SERVER_URL`; ≥ 0.10.0 required); if you have it locally, set `TAPP_SERVER_BIN=<path>`.
 - **GPU**: `ENABLE_GPU=1` (driver branch `NVIDIA_DRIVER_BRANCH`, default `580`) builds a confidential-GPU image, a separate identity from the CPU one — see [`GPU.md`](GPU.md).
-- Storage / Sysbox knobs: `DATA_ROOT` (docker data-root, default `/data/docker`, on the runtime volume), `CONTAINERD_ROOT` (default `/data/containerd`), `DOCKER_VERSION` (default `5:27.5.1-…noble`; empty = repo default), `ENABLE_SYSBOX` / `SYSBOX_VERSION` (default `0.7.0`).
+- Storage / Sysbox knobs: `DATA_ROOT` (docker data-root, default `/data/docker`, on the runtime volume), `CONTAINERD_ROOT` (default `/data/containerd`), `DOCKER_VERSION` (default `5:27.5.1-…noble`; empty = repo default), `ENABLE_SYSBOX` / `SYSBOX_VERSION` (default `0.7.0`) / `SYSBOX_DEB_URL` (default: the version's GitHub release asset) / `SYSBOX_DEB_SHA256` (the expected hash of that file; the build stops on any other).
 - Publish (Stage C, opt-in): `PUBLISH_AS=<image-name>` publishes the built image after the build to the cloud `CLOUD` names — GCP by default, Alibaba Cloud with `CLOUD=ali` (see [Publish to GCP](#publish-to-gcp-stage-c)); `GCS_BUCKET` / `GCP_PROJECT` / `GUEST_OS_FEATURES` pass through.
 - Other environment variables: `DNS_FALLBACK` `PURGE_KERNEL` `CONFIG_DIR` `FDE_PACKAGE` `ROOTFS_MODE` `IN_PLACE` `INSTALL_KERNEL` `NBD_RESET` (see the top of the script).
 

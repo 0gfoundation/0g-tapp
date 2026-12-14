@@ -45,7 +45,11 @@ CONTAINERD_ROOT="${CONTAINERD_ROOT:-/data/containerd}" # containerd root (image 
 # happens regardless). Requires Docker <=27.x (see DOCKER_VERSION).
 ENABLE_SYSBOX="${ENABLE_SYSBOX:-0}"
 SYSBOX_VERSION="${SYSBOX_VERSION:-0.7.0}"
-SYSBOX_DEB_URL="${SYSBOX_DEB_URL:-https://downloads.nestybox.com/sysbox/releases/v${SYSBOX_VERSION}/sysbox-ce_${SYSBOX_VERSION}-0.linux_amd64.deb}"
+# The project's own GitHub release asset: downloads.nestybox.com no longer serves the 0.7.0 deb
+# (404 since 2026-12), which failed every image build silently inside virt-customize. Pinned by
+# sha256, so a changed or substituted file stops the build instead of landing in the image.
+SYSBOX_DEB_URL="${SYSBOX_DEB_URL:-https://github.com/nestybox/sysbox/releases/download/v${SYSBOX_VERSION}/sysbox-ce_${SYSBOX_VERSION}.linux_amd64.deb}"
+SYSBOX_DEB_SHA256="${SYSBOX_DEB_SHA256:-eeff273671467b8fa351ab3d40709759462dc03d9f7b50a1b207b37982ce40a9}"
 # Two independent build dimensions (each image = one of each):
 #   CLOUD       gcp | ali  — **publish target only** (Stage C: publish-gcp-image.sh vs
 #               publish-ali-image.sh). It no longer changes a single byte of the image: one HWE
@@ -684,7 +688,8 @@ export DEBIAN_FRONTEND=noninteractive
 # fuse3 (not fuse/fuse2): sysbox-fs 0.7.0 uses libfuse3 and needs fusermount3 to mount its
 # per-container FUSE fs, else container launch fails with "fusermount3: not found / FuseServer InitWait".
 apt-get install -y jq rsync fuse3 || true
-wget -qO /tmp/sysbox-ce.deb "$SYSBOX_DEB_URL"
+wget -nv -O /tmp/sysbox-ce.deb "$SYSBOX_DEB_URL"
+echo "$SYSBOX_DEB_SHA256  /tmp/sysbox-ce.deb" | sha256sum -c -
 dpkg -i /tmp/sysbox-ce.deb || apt-get -f install -y
 rm -f /tmp/sysbox-ce.deb
 systemctl enable sysbox.service || true
