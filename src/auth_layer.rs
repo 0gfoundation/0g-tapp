@@ -35,8 +35,9 @@ impl AuthLayer {
         } else {
             (None, false)
         };
-        // NOTE: main.rs always uses with_permission_manager; this path only
-        // serves tests and keeps the claim/persistence wiring out of the layer.
+        // NOTE: main.rs uses with_permission_manager whenever permissions are enabled
+        // (that carries the claim/persistence wiring); it comes here only for an explicit
+        // `enabled = false`. Tests use both.
 
         Self {
             permission_manager,
@@ -109,22 +110,8 @@ where
                 "Processing authentication"
             );
 
-            // If auth is not enabled, allow all requests
-            if !enabled || permission_manager.is_none() {
-                debug!("Authentication disabled, allowing request");
-                return inner.call(req).await;
-            }
-
-            let pm = permission_manager.as_ref().unwrap();
-
             // Check if method requires authentication
             let method_permission = get_method_permission(&method_name);
-
-            // Public methods don't require authentication
-            if method_permission == MethodPermission::Public {
-                debug!(method = %method_name, "Public method, no auth required");
-                return inner.call(req).await;
-            }
 
             // Socket-only methods: no signature, but the request must have arrived on the
             // Unix socket. tonic records connect-info per listener, and only the Unix one
@@ -132,6 +119,11 @@ where
             // judgement about an address. Asked as "is it the socket?", never as "is it not
             // TCP?": the TLS listener records its own connect-info and no TcpConnectInfo, and
             // any listener added later is refused until it is deliberately admitted here.
+            //
+            // Checked first, before "authentication disabled" lets everything through. The
+            // rule is about where a request came from, not who signed it, so it holds with
+            // signature checks off too; placed after that early return, a node started
+            // without a permission config handed key material to any remote caller.
             if method_permission == MethodPermission::LocalOnly {
                 let over_socket = req
                     .extensions()
@@ -153,6 +145,20 @@ where
                     return Ok(response);
                 }
                 debug!(method = %method_name, "Local socket method, no auth required");
+                return inner.call(req).await;
+            }
+
+            // If auth is not enabled, allow all other requests
+            if !enabled || permission_manager.is_none() {
+                debug!("Authentication disabled, allowing request");
+                return inner.call(req).await;
+            }
+
+            let pm = permission_manager.as_ref().unwrap();
+
+            // Public methods don't require authentication
+            if method_permission == MethodPermission::Public {
+                debug!(method = %method_name, "Public method, no auth required");
                 return inner.call(req).await;
             }
 
@@ -665,6 +671,25 @@ mod signed_body_tests {
         >,
         Seen,
     ) {
+        let pm = Arc::new(PermissionManager::new(Some(address_of(&KEY))));
+        middleware_with(AuthLayer::with_permission_manager(pm))
+    }
+
+    fn middleware_with(
+        layer: AuthLayer,
+    ) -> (
+        AuthMiddleware<
+            impl Service<
+                    http::Request<BoxBody>,
+                    Response = http::Response<BoxBody>,
+                    Error = std::convert::Infallible,
+                    Future = impl Send,
+                > + Clone
+                + Send
+                + 'static,
+        >,
+        Seen,
+    ) {
         let seen: Seen = Arc::new(Mutex::new(None));
         let record = seen.clone();
         let inner = tower::service_fn(move |req: http::Request<BoxBody>| {
@@ -679,8 +704,6 @@ mod signed_body_tests {
                 Ok::<_, std::convert::Infallible>(http::Response::new(tonic::body::empty_body()))
             }
         });
-        let pm = Arc::new(PermissionManager::new(Some(address_of(&KEY))));
-        let layer = AuthLayer::with_permission_manager(pm);
         (layer.layer(inner), seen)
     }
 
@@ -790,6 +813,70 @@ mod signed_body_tests {
             None,
             "over the socket it must reach the service"
         );
+    }
+
+    #[tokio::test]
+    async fn with_signature_checks_off_a_socket_only_method_still_needs_the_socket() {
+        // The socket rule once sat after the "authentication disabled" early return, so a
+        // node started without a permission config served key material to any remote
+        // caller. Every socket-only method, read from the proto so a new one is covered.
+        let local_only: Vec<String> = include_str!("../proto/tapp_service.proto")
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("rpc "))
+            .map(|r| r.split('(').next().unwrap_or("").trim().to_string())
+            .filter(|m| classify(m) == Some(MethodPermission::LocalOnly))
+            .collect();
+        assert!(
+            local_only.iter().any(|m| m == "GetAppTlsCert"),
+            "parsed {local_only:?}"
+        );
+
+        for method in &local_only {
+            let (mut svc, seen) = middleware_with(AuthLayer::new(None));
+
+            let bare = request(method, frame(&[]), "", 0, None);
+            let mut over_tcp = request(method, frame(&[]), "", 0, None);
+            over_tcp
+                .extensions_mut()
+                .insert(tonic::transport::server::TcpConnectInfo {
+                    local_addr: None,
+                    remote_addr: Some("203.0.113.7:40000".parse().unwrap()),
+                });
+            let mut over_tls = request(method, frame(&[]), "", 0, None);
+            over_tls
+                .extensions_mut()
+                .insert(tapp_common::bound_tls::server::BoundConnectInfo {
+                    local_addr: None,
+                    remote_addr: None,
+                    exporter: tapp_common::bound_tls::Exporter([0u8; 32]),
+                });
+            for (path, req) in [("bare", bare), ("tcp", over_tcp), ("tls", over_tls)] {
+                let resp = svc.call(req).await.unwrap();
+                assert_eq!(
+                    grpc_status(&resp),
+                    Some(tonic::Code::PermissionDenied as i32),
+                    "{method} over {path}"
+                );
+            }
+            assert!(
+                seen.lock().unwrap().is_none(),
+                "{method}: the service must not be reached"
+            );
+
+            let mut over_socket = request(method, frame(&[]), "", 0, None);
+            over_socket
+                .extensions_mut()
+                .insert(tonic::transport::server::UdsConnectInfo {
+                    peer_addr: None,
+                    peer_cred: None,
+                });
+            let resp = svc.call(over_socket).await.unwrap();
+            assert_eq!(
+                grpc_status(&resp),
+                None,
+                "{method} over the socket must reach the service"
+            );
+        }
     }
 
     #[tokio::test]

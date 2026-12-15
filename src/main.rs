@@ -10,7 +10,7 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::Server;
 use tower::ServiceBuilder;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
 #[command(name = "tapp-server")]
@@ -33,7 +33,12 @@ struct Args {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
-    // Step 1: Load configuration first (before initializing logging)
+    // Step 1: Load configuration first (before initializing logging).
+    //
+    // A config that cannot be read, or that says nothing about permissions, stops the
+    // node. Falling back to defaults used to start it with signature checks off and the
+    // TLS listener on 0.0.0.0 — open to whoever reached the port, while the attested image
+    // still looked right.
     let mut config = match TappConfig::load(args.config.clone()) {
         Ok(config) => {
             // Use println because tracing is not initialized yet
@@ -41,9 +46,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             config
         }
         Err(e) => {
-            println!("⚠ Failed to load config from {}: {}", args.config, e);
-            println!("Using default configuration");
-            TappConfig::default()
+            eprintln!("✗ Failed to load config from {}: {}", args.config, e);
+            eprintln!("✗ refusing to start without a valid config");
+            std::process::exit(1);
+        }
+    };
+    let permission = match config.permission() {
+        Ok(permission) => permission.clone(),
+        Err(e) => {
+            eprintln!("✗ {}: {}", args.config, e);
+            eprintln!("✗ refusing to start");
+            std::process::exit(1);
         }
     };
 
@@ -73,20 +86,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Step 5: Initialize PermissionManager if configured. The owner is NOT
     // set here — it is established after the MeasurementService is up (Step
     // 6.5), so the claim can be extended into the runtime measurement.
-    let permission_manager = if let Some(ref perm_config) = config.server.permission {
-        if perm_config.enabled {
-            info!("🔐 Permission-based authentication enabled");
-            let pm = Arc::new(
-                PermissionManager::new(None)
-                    .with_owner_state_path(perm_config.owner_state_path.clone()),
-            );
-            Some(pm)
-        } else {
-            info!("🔓 Permission-based authentication disabled");
-            None
-        }
+    let permission_manager = if permission.enabled {
+        info!("🔐 Permission-based authentication enabled");
+        let pm = Arc::new(
+            PermissionManager::new(None).with_owner_state_path(permission.owner_state_path.clone()),
+        );
+        Some(pm)
     } else {
-        info!("🔓 Permission-based authentication not configured");
+        warn!(
+            "🔓 Permission-based authentication disabled by config: owner-only RPCs need no \
+             signature (key material stays on the Unix socket). Development only."
+        );
         None
     };
 
@@ -181,7 +191,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth_layer = if let Some(pm) = permission_manager {
         AuthLayer::with_permission_manager(pm)
     } else {
-        AuthLayer::new(config.server.permission.clone())
+        AuthLayer::new(Some(permission))
     };
 
     let layer = ServiceBuilder::new().layer(auth_layer).into_inner();
