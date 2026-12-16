@@ -65,6 +65,20 @@ impl TappConfig {
             .into()
         })
     }
+
+    /// The `[server.permission]` section this node runs with.
+    ///
+    /// Required rather than defaulted. A config without it used to start the node with
+    /// signature checks off: every owner-only RPC open to whoever reached the port, and
+    /// nothing in the attested image to show it. `enabled = false` still runs that way,
+    /// but only because someone wrote it down.
+    pub fn permission(&self) -> Result<&PermissionConfig, String> {
+        self.server.permission.as_ref().ok_or_else(|| {
+            "the config has no [server.permission] section; add `enabled = true` \
+             (or `enabled = false` to run without signature checks, for development only)"
+                .to_string()
+        })
+    }
 }
 
 /// Where an app's TLS private key comes from. The two are not better and worse — they
@@ -483,5 +497,28 @@ node_urls = ["http://kms-1:9091"]
         )
         .unwrap();
         assert_eq!(config.kbs.unwrap().node_urls, vec!["http://kms-1:9091"]);
+    }
+}
+
+#[cfg(test)]
+mod permission_section {
+    use super::*;
+
+    #[test]
+    fn a_config_without_the_section_is_refused() {
+        // Defaulting here meant signature checks off, so a missing section must stop the
+        // node rather than quietly open it.
+        let config: TappConfig =
+            toml::from_str("[server]\nbind_address = \"0.0.0.0:50051\"\n").unwrap();
+        assert!(config.permission().is_err());
+        assert!(TappConfig::default().permission().is_err());
+    }
+
+    #[test]
+    fn a_written_down_choice_is_taken_either_way() {
+        let on: TappConfig = toml::from_str("[server.permission]\nenabled = true\n").unwrap();
+        assert!(on.permission().unwrap().enabled);
+        let off: TappConfig = toml::from_str("[server.permission]\nenabled = false\n").unwrap();
+        assert!(!off.permission().unwrap().enabled);
     }
 }

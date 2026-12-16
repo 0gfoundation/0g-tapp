@@ -457,7 +457,9 @@ cargo build --release
 
 ## Configuration
 
-Create a `config.toml` file:
+Create a `config.toml` file. tapp-server (≥0.12.1) refuses to start if it cannot read or
+parse the file, or if the file has no `[server.permission]` section — older versions fell
+back to defaults, which meant signature checks off:
 
 ```toml
 [server]
@@ -501,6 +503,8 @@ tls_key_source = "local"
 # ca_url = "http://ca:8080"
 
 [server.permission]
+# Required (≥0.12.1). `enabled = false` turns signature checks off — development
+# only. The socket-only methods stay socket-only either way.
 enabled = true
 # Owner is OPTIONAL: leave it unset and the tapp boots UNCLAIMED — the first
 # valid signer of `tapp-cli claim-config` becomes the owner, recorded as a

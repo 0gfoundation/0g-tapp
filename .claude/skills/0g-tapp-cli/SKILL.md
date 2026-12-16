@@ -1,7 +1,7 @@
 ---
 name: 0g-tapp-cli
 description: Use this skill when the user wants to deploy, manage, or troubleshoot applications on a 0G Tapp (Trusted Application Platform) server using tapp-cli. Covers start/stop apps, on-chain registration, registry login, check task status, view logs, and manage docker compose deployments across multiple remote TEE servers.
-version: 1.32.0
+version: 1.32.1
 author: 0G Labs
 tags: [0g, tapp, tee, docker, deployment, cli, onchain]
 ---
@@ -433,6 +433,7 @@ Each app gets its **own encrypted volume** (LUKS; key derived per-app by the KMS
 | `this signature was already used` | a signature is single-use (v0.9.0+); just re-run the command (it signs afresh) |
 | `this signature was made before tapp-server last started` | the server restarted after you signed; re-run. Persisting right after a restart means your clock is behind the server's — fix the clock or wait out the skew |
 | `this node accepts only body-bound signatures` | tapp-server >= 0.9.0 with an old tapp-cli, or `--legacy-sign` given — upgrade tapp-cli / drop the flag |
+| node unreachable on every port after an image or config change; tapp-server log ends in `refusing to start` | tapp-server ≥0.12.1 will not start on a `config.toml` it cannot read or parse, or one without `[server.permission]` (older ones fell back to defaults with signature checks off). Fix the file; `enabled = false` is development only |
 | `unauthorized: authentication required` (pull) | registry token expired → `docker-login` with fresh token, retry |
 | `required variable TAPP_REGISTRY is missing` (compose interpolation) | that var absent from the uploaded `.env` |
 | container stuck `restarting` | `get-app-logs --service <svc>` → missing env var / mount file |
