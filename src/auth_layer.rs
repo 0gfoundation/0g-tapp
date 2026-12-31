@@ -1029,7 +1029,7 @@ mod signed_body_tests {
         let body = frame(&msg.encode_to_vec());
         let now = chrono::Utc::now().timestamp();
         // A process that has been up longer than the window, so only the window decides.
-        svc.replay = Arc::new(ReplayGuard::started_at(now - 900));
+        svc.replay = Arc::new(ReplayGuard::started(std::time::Duration::from_secs(900)));
 
         let ts = now - 480;
         let sig = signed_v2(&KEY, "StartApp", &msg, ts);
