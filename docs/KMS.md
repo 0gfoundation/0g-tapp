@@ -58,11 +58,14 @@ group_pubkey = 80be83e5fa1110a6c4ff55db2d991db2f5a296b001f9ec63b559007875e1eae4d
 
 | node | zone | KBS endpoint (`--kbs-urls`) |
 |---|---|---|
-| 1 | us-central1-a | `https://34.30.142.206:9443` |
+| 1 | ap-southeast-1b (Alibaba Cloud) | `https://47.236.196.87:9443` |
 | 2 | us-east1-c | `https://35.185.85.8:9443` |
 | 3 | us-east4-a | `https://136.90.95.17:9443` |
 | 4 | us-west1-a | `https://136.86.212.43:9443` |
 | 5 | us-east5-b | `https://34.162.61.63:9443` |
+
+Node 1 moved to that address on 2026-12-30. The one it had before, `34.30.142.206`, is no
+longer a KMS node: take it out of any `--kbs-urls` that still names it.
 
 This cluster replaced, on 2026-10-11, the one with `group_pubkey 8fbb1b3f…3541` (a new
 master, not a reshare): every key derived from the old one is gone, and a testnet node

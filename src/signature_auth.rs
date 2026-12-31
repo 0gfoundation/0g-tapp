@@ -119,14 +119,19 @@ pub struct ReplayGuard {
     /// When this process started. The memory above starts empty, so a signature made
     /// before then may already have run in the previous process — a restart, which a
     /// persisted claim now makes seamless, would otherwise reopen the whole window.
-    started_at: i64,
+    ///
+    /// Kept on the monotonic clock, because tapp-server can start before the machine has
+    /// set its wall clock. One whose hardware clock keeps local time boots hours ahead
+    /// (Aliyun: 8 h); a start noted by that clock would lie in the future once the clock
+    /// is put right, and every owner signature would be refused until then.
+    started: std::time::Instant,
 }
 
 impl Default for ReplayGuard {
     fn default() -> Self {
         Self {
             seen: Default::default(),
-            started_at: chrono::Utc::now().timestamp(),
+            started: std::time::Instant::now(),
         }
     }
 }
@@ -144,13 +149,13 @@ pub enum Admission {
 }
 
 impl ReplayGuard {
-    /// A guard whose process started at `ts` — for tests about the timestamp window,
+    /// A guard whose process started `ago` — for tests about the timestamp window,
     /// which a guard started "now" would cut short.
     #[cfg(test)]
-    pub fn started_at(ts: i64) -> Self {
+    pub fn started(ago: std::time::Duration) -> Self {
         Self {
             seen: Default::default(),
-            started_at: ts,
+            started: std::time::Instant::now() - ago,
         }
     }
 
@@ -158,7 +163,17 @@ impl ReplayGuard {
     /// `message` the exact string that was signed, `signed_ts` the timestamp
     /// inside it.
     pub fn admit(&self, signer: &str, message: &str, signed_ts: i64) -> Admission {
-        if signed_ts < self.started_at {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.admit_at(signer, message, signed_ts, now_ms)
+    }
+
+    /// [`admit`](Self::admit) with the wall clock reading `now_ms`, so that a test can set
+    /// that clock while the process runs.
+    fn admit_at(&self, signer: &str, message: &str, signed_ts: i64, now_ms: i64) -> Admission {
+        // When the process started, by the clock as it is now — not as it was then.
+        let age_ms = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let started_at = now_ms.saturating_sub(age_ms).div_euclid(1000);
+        if signed_ts < started_at {
             return Admission::PredatesProcess;
         }
         let mut h = Keccak256::new();
@@ -166,10 +181,11 @@ impl ReplayGuard {
         h.update([0u8]);
         h.update(message.as_bytes());
         let digest: [u8; 32] = h.finalize().into();
-        let now = chrono::Utc::now().timestamp();
+        let now = now_ms.div_euclid(1000);
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
-        // Prune whatever can no longer validate anyway (small slack for clock skew).
-        seen.retain(|_, ts| (now - *ts).abs() <= MAX_TIMESTAMP_DIFF + 60);
+        // Prune whatever can no longer validate anyway (small slack for clock skew). One
+        // dated ahead of now stays: the clock was set back since, and will reach it again.
+        seen.retain(|_, ts| now - *ts <= MAX_TIMESTAMP_DIFF + 60);
         if seen.insert(digest, signed_ts).is_none() {
             Admission::Admitted
         } else {
@@ -355,5 +371,79 @@ mod replay_guard_tests {
             Admission::PredatesProcess
         );
         assert_eq!(g.len(), 0);
+    }
+
+    const EIGHT_HOURS: i64 = 8 * 3600;
+
+    /// A machine whose hardware clock keeps local time starts tapp-server hours ahead of
+    /// UTC and corrects the clock moments later. The owner's signatures, made by the right
+    /// time, must not read as older than the process.
+    #[test]
+    fn a_clock_set_back_after_the_start_refuses_no_new_signature() {
+        let g = ReplayGuard::default();
+        let right = chrono::Utc::now().timestamp() - EIGHT_HOURS;
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x01:1", right, right * 1000),
+            Admission::Admitted
+        );
+        // …while one from before the start is still refused, by the corrected clock.
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x02:1", right - 30, right * 1000),
+            Admission::PredatesProcess
+        );
+    }
+
+    /// The other way round: a clock that was behind at the start must not make a signature
+    /// from before it look new.
+    #[test]
+    fn a_clock_set_forward_after_the_start_admits_no_old_signature() {
+        let g = ReplayGuard::default();
+        let right = chrono::Utc::now().timestamp() + EIGHT_HOURS;
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x01:1", right - 30, right * 1000),
+            Admission::PredatesProcess
+        );
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x01:1", right, right * 1000),
+            Admission::Admitted
+        );
+    }
+
+    /// What ran while the clock was ahead must still be known when it gets there again.
+    #[test]
+    fn a_request_admitted_under_a_clock_that_was_ahead_is_not_forgotten() {
+        let g = ReplayGuard::default();
+        let right = chrono::Utc::now().timestamp();
+        let ahead = right + EIGHT_HOURS;
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x01:1", ahead, ahead * 1000),
+            Admission::Admitted
+        );
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x02:1", right, right * 1000),
+            Admission::Admitted
+        );
+        assert_eq!(
+            g.admit_at("0xa", "StartApp:0x01:1", ahead, ahead * 1000),
+            Admission::Replayed
+        );
+    }
+
+    /// An ordinary request, once the process has run for a while: anything inside the
+    /// timestamp window passes, however old within it.
+    #[test]
+    fn a_long_running_process_admits_the_whole_window() {
+        let g = ReplayGuard::started(std::time::Duration::from_secs(2 * 3600));
+        let now = chrono::Utc::now().timestamp();
+        for (i, ts) in [now - MAX_TIMESTAMP_DIFF, now, now + MAX_TIMESTAMP_DIFF]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(
+                g.admit("0xa", &format!("StartApp:0x0{i}:1"), ts),
+                Admission::Admitted
+            );
+        }
+        assert_eq!(g.len(), 3);
     }
 }

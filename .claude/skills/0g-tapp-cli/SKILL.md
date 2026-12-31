@@ -1,7 +1,7 @@
 ---
 name: 0g-tapp-cli
 description: Use this skill when the user wants to deploy, manage, or troubleshoot applications on a 0G Tapp (Trusted Application Platform) server using tapp-cli. Covers start/stop apps, on-chain registration, registry login, check task status, view logs, and manage docker compose deployments across multiple remote TEE servers.
-version: 1.32.1
+version: 1.32.2
 author: 0G Labs
 tags: [0g, tapp, tee, docker, deployment, cli, onchain]
 ---
@@ -431,7 +431,7 @@ Each app gets its **own encrypted volume** (LUKS; key derived per-app by the KMS
 | `PermissionDenied` | wrong key, or server is UNCLAIMED (v0.3.0+ canonical image) — run `claim-config` first; or tapp-cli >= 0.9.0 against tapp-server < 0.9.0 — add `--legacy-sign` |
 | `refusing to claim: this tapp-server reports version …` | tapp-cli >= 0.9.0 claiming a node older than 0.9.0: add `--legacy-sign`. (Refused on purpose — such a server would recover an unrelated address from the new signature and record IT as the owner.) |
 | `this signature was already used` | a signature is single-use (v0.9.0+); just re-run the command (it signs afresh) |
-| `this signature was made before tapp-server last started` | the server restarted after you signed; re-run. Persisting right after a restart means your clock is behind the server's — fix the clock or wait out the skew |
+| `this signature was made before tapp-server last started` | the server restarted after you signed; re-run. Persisting right after a restart means your clock is behind the server's — fix the clock or wait out the skew. On tapp-server ≤ 0.12.0 it can also mean the machine booted with its clock ahead (Aliyun: 8 h, on the first boot) and tapp-server started before the clock was set: then every signature is refused for that long, with your clock right. `get-service-status` shows a start time in the future — reboot the machine once; fixed in 0.12.1 |
 | `this node accepts only body-bound signatures` | tapp-server >= 0.9.0 with an old tapp-cli, or `--legacy-sign` given — upgrade tapp-cli / drop the flag |
 | node unreachable on every port after an image or config change; tapp-server log ends in `refusing to start` | tapp-server ≥0.12.1 will not start on a `config.toml` it cannot read or parse, or one without `[server.permission]` (older ones fell back to defaults with signature checks off). Fix the file; `enabled = false` is development only |
 | `unauthorized: authentication required` (pull) | registry token expired → `docker-login` with fresh token, retry |
